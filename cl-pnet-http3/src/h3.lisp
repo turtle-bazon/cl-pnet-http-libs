@@ -715,10 +715,10 @@ connection errors in this direction, and RFC 9114 7.2 says which one each is:
 PUSH_PROMISE names an identifier this side never offered, while CANCEL_PUSH on
 a request stream is a frame the stream type does not allow."
   (case ftype
-    (#.+h3-frame-priority-update+ (h3-apply-priority h3-conn stream-id payload))
-    (#.+h3-frame-push-promise+
+    (#xF0700 (h3-apply-priority h3-conn stream-id payload))
+    (#x05
      (error 'h3-id-error :reason "PUSH_PROMISE on a request stream"))
-    (#.+h3-frame-cancel-push+
+    (#x03
      (error 'h3-frame-unexpected :reason "CANCEL_PUSH on a request stream"))))
 
 (defun h3-server-one-frame (ftype h3-conn stream-id payload seen)
@@ -731,7 +731,7 @@ trailers and a third field section are malformed messages."
   (when (and (= ftype +h3-frame-headers+) (getf seen :trailers))
     (h3-bad-field "a third field section on one stream"))
   (case ftype
-    (#.+h3-frame-headers+
+    (#x01
      (multiple-value-bind (ok m p hs pseudos)
          (h3-server-note-headers h3-conn stream-id payload (getf seen :headers))
        (cond ((not ok) (setf (getf seen :blocked) t))
@@ -746,7 +746,7 @@ trailers and a third field section are malformed messages."
                 ;; Set once, on the request's own field section: a trailer saying
                 ;; so must not turn a content body into capsules.
                 (setf (getf seen :capsule) (h3-capsule-protocol-p hs))))))
-    (#.+h3-frame-data+
+    (#x00
      (unless (getf seen :headers)
        (h3-bad-field "DATA before HEADERS"))
      (when (getf seen :trailers)
