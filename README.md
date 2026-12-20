@@ -12,21 +12,6 @@ HTTP client and protocol systems built on the `cl-pnet` event loop and the
 TLS lives in `cl-ssl` and is used through `cl-pnet-tls`; this repository does
 not implement a TLS stack of its own.
 
-## Loading
-
-Point ASDF at this repository tree, then load systems by name:
-
-```lisp
-(asdf:initialize-source-registry
- (list :source-registry
-       (list :tree "/path/to/cl-pnet-http-libs/")
-       :inherit-configuration))
-(asdf:load-system "cl-pnet-http3")
-```
-
-The HTTP codecs are in `cl-http-codecs`, and the event loop, TLS and QUIC
-transport are in `cl-pnet-base-libs`.
-
 ## Tests
 
 Test certificates are generated on demand into `build/test-certs/`, never
