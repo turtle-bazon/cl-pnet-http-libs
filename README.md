@@ -12,34 +12,6 @@ HTTP client and protocol systems built on the `cl-pnet` event loop and the
 TLS lives in `cl-ssl` and is used through `cl-pnet-tls`; this repository does
 not implement a TLS stack of its own.
 
-## Tests
-
-Test certificates are generated on demand into `build/test-certs/`, never
-committed.  The tests use FiveAM and the `cl-pnet` test backend selected by
-`PNET_BACKEND` (`puma` by default, or `libev`, `libuv`).
-
-```sh
-make test-certs
-make test-http1
-make test-http2
-make test-http3
-make test-h3-parser
-make test-h3-datagram
-make test-h3-capsule
-make test-h3-integration
-make test-cancel
-make test
-```
-
-Optional targets for external peers are run on request only:
-
-```sh
-make test-external-compliance
-make test-compliance-harness
-make interop-aioquic
-make interop-chromium
-```
-
 ## License
 
 GPL-3.0-or-later.  See `LICENSE`.
