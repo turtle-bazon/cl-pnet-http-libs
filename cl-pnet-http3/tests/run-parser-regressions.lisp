@@ -9,7 +9,7 @@
 (require :asdf)
 (asdf:load-system :cl-pnet-quic)
 (asdf:load-system :cl-pnet-http3)
-(asdf:load-system :metabang-bind)
+(ql:quickload :metabang-bind :silent t)
 
 (load (merge-pathnames "test-parser-regressions.lisp"
                        (make-pathname :name nil :type nil :defaults *load-truename*)))

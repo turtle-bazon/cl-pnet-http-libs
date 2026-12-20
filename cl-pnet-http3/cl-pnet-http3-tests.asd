@@ -2,7 +2,7 @@
   :description "Tests for cl-pnet-http3"
   :author "pesekey"
   :license "GPL-3.0-or-later"
-  :depends-on (#:cl-pnet-http3 #:cl-pnet #:fiveam)
+  :depends-on (#:cl-pnet-http3 #:cl-pnet #:fiveam #:metabang-bind)
   :serial t
   :components ((:module "tests"
                 :serial t
