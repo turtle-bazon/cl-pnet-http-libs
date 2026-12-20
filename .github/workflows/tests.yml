@@ -59,24 +59,38 @@ jobs:
             sbcl)
               sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)'
-              sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
-                --eval "$QL_SETUP"
               ;;
             ccl)
               "$LISP_BIN" -n --batch --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)' --eval '(ccl:quit)'
-              "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
-                --eval "$QL_SETUP" \
-                --eval '(ccl:quit)'
               ;;
             ecl)
               ecl --norc --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
-              ecl --norc --load "$HOME/quicklisp/setup.lisp" \
-                --eval "$QL_SETUP" \
-                --eval '(ext:quit 0)'
               ;;
           esac
+          # The dist metadata is regenerated in place; a fetch during the
+          # rewrite can arrive empty. Retry the install until it succeeds.
+          for attempt in 1 2 3 4 5; do
+            case "${{ matrix.lisp }}" in
+              sbcl)
+                sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
+                  --eval "$QL_SETUP" && break
+                ;;
+              ccl)
+                "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
+                  --eval "$QL_SETUP" --eval '(ccl:quit)' && break
+                ;;
+              ecl)
+                ecl --norc --load "$HOME/quicklisp/setup.lisp" \
+                  --eval "$QL_SETUP" --eval '(ext:quit 0)' && break
+                ;;
+            esac
+            if [ "$attempt" = 5 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Run tests
         run: make test LISP="$LISP_BIN"
