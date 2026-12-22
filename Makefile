@@ -1,5 +1,9 @@
 LISP            ?= sbcl
 QUICKLISP_SETUP ?= $(HOME)/quicklisp/setup.lisp
+# Disable Quicklisp's local-projects searcher: tests resolve systems from the
+# checkout and dists, and ECL on Windows returns NIL for file-write-date on a
+# directory, which breaks the local-projects index freshness check.
+QL_INIT = --load "$(QUICKLISP_SETUP)" --eval '(setf ql:*local-project-directories* nil)'
 # Use the shell so a Lisp path containing spaces is not split by notdir.
 LISP_NAME       := $(shell basename "$(LISP)")
 
@@ -37,7 +41,7 @@ CL_PNET_TEST_CERTS ?= $(BUILD_DIR)/test-certs
 export CL_PNET_ROOT CL_PNET_TEST_CERTS
 
 RUN = "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) \
-      --load "$(QUICKLISP_SETUP)" \
+      $(QL_INIT) \
       --load tests/pnet-backend.lisp
 
 .DEFAULT_GOAL := test
