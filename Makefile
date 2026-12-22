@@ -1,6 +1,7 @@
 LISP            ?= sbcl
 QUICKLISP_SETUP ?= $(HOME)/quicklisp/setup.lisp
-LISP_NAME       := $(notdir $(LISP))
+# Use the shell so a Lisp path containing spaces is not split by notdir.
+LISP_NAME       := $(shell basename "$(LISP)")
 
 ifneq (,$(filter sbcl sbcl.exe,$(LISP_NAME)))
 LISP_BATCH_FLAGS ?= --non-interactive
@@ -35,7 +36,7 @@ CL_PNET_ROOT ?= $(CURDIR)
 CL_PNET_TEST_CERTS ?= $(BUILD_DIR)/test-certs
 export CL_PNET_ROOT CL_PNET_TEST_CERTS
 
-RUN = $(LISP) $(LISP_FLAGS) $(LISP_BATCH_FLAGS) \
+RUN = "$(LISP)" $(LISP_FLAGS) $(LISP_BATCH_FLAGS) \
       --load "$(QUICKLISP_SETUP)" \
       --load tests/pnet-backend.lisp
 
