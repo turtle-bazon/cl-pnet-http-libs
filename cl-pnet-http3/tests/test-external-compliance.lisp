@@ -5,8 +5,8 @@
                        (make-pathname :name nil :type nil :defaults *load-truename*)))
 
 (require :asdf)
-(asdf:load-system :cl-pnet-quic)
-(asdf:load-system :cl-pnet-http3)
+(ql:quickload :cl-pnet-quic)
+(ql:quickload :cl-pnet-http3)
 
 ;;; The HTTP/3 datagram announcement is off for this run. The nghttp3 bundled
 ;;; with gnutls 3.8.x implements the pre-final draft of the datagram extension,

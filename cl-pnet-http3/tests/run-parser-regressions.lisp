@@ -7,8 +7,8 @@
                        (make-pathname :name nil :type nil :defaults *load-truename*)))
 
 (require :asdf)
-(asdf:load-system :cl-pnet-quic)
-(asdf:load-system :cl-pnet-http3)
+(ql:quickload :cl-pnet-quic)
+(ql:quickload :cl-pnet-http3)
 (ql:quickload :metabang-bind :silent t)
 
 (load (merge-pathnames "test-parser-regressions.lisp"
