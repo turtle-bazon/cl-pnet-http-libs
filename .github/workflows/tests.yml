@@ -293,9 +293,11 @@ jobs:
           set -eux
           WIN_ROOT="$(cygpath -m "$PWD")"
           for backend in puma libuv; do
+            echo "::group::PNET_BACKEND=$backend"
             PNET_BACKEND="$backend" make test LISP="$LISP_BIN" \
               CL_PNET_ROOT="$WIN_ROOT" \
               BUILD_DIR="$WIN_ROOT/build"
+            echo "::endgroup::"
           done
 
   freebsd:
@@ -355,5 +357,7 @@ jobs:
                 ;;
             esac
             for backend in puma libev libuv; do
+              echo "::group::PNET_BACKEND=$backend"
               PNET_BACKEND="$backend" SSL_BACKEND=lisp gmake test LISP="$LISP_BIN"
+              echo "::endgroup::"
             done
