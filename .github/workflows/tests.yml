@@ -29,7 +29,7 @@ jobs:
       - name: Install dependencies and Lisp
         run: |
           sudo apt-get update
-          sudo apt-get install -y libev-dev libuv1-dev openssl curl bzip2 ca-certificates
+          sudo apt-get install -y libev-dev libuv1-dev libssl-dev openssl curl bzip2 ca-certificates
           case "${{ matrix.lisp }}" in
             sbcl)
               curl -fsSL -o "$RUNNER_TEMP/sbcl.tar.bz2" \
@@ -82,9 +82,11 @@ jobs:
         run: |
           set -eu
           for backend in puma libev libuv; do
-            echo "::group::PNET_BACKEND=$backend"
-            PNET_BACKEND="$backend" make test LISP="$LISP_BIN"
-            echo "::endgroup::"
+            for ssl in lisp ffi; do
+              echo "::group::PNET_BACKEND=$backend SSL_BACKEND=$ssl"
+              PNET_BACKEND="$backend" SSL_BACKEND="$ssl" make test LISP="$LISP_BIN"
+              echo "::endgroup::"
+            done
           done
 
   windows:
@@ -219,9 +221,9 @@ jobs:
         run: |
           set -eux
           WIN_ROOT="$(cygpath -m "$PWD")"
-          for backend in puma libuv; do
-            echo "::group::PNET_BACKEND=$backend"
-            PNET_BACKEND="$backend" make test LISP="$LISP_BIN" \
+          for backend in puma; do
+            echo "::group::PNET_BACKEND=$backend SSL_BACKEND=lisp"
+            PNET_BACKEND="$backend" SSL_BACKEND=lisp make test LISP="$LISP_BIN" \
               CL_PNET_ROOT="$WIN_ROOT" \
               BUILD_DIR="$WIN_ROOT/build"
             echo "::endgroup::"
@@ -284,7 +286,9 @@ jobs:
                 ;;
             esac
             for backend in puma libev libuv; do
-              echo "::group::PNET_BACKEND=$backend"
-              PNET_BACKEND="$backend" SSL_BACKEND=lisp gmake test LISP="$LISP_BIN"
-              echo "::endgroup::"
+              for ssl in lisp ffi; do
+                echo "::group::PNET_BACKEND=$backend SSL_BACKEND=$ssl"
+                PNET_BACKEND="$backend" SSL_BACKEND="$ssl" gmake test LISP="$LISP_BIN"
+                echo "::endgroup::"
+              done
             done
