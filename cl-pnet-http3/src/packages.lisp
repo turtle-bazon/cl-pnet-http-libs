@@ -9,10 +9,12 @@
                 #:quic-connection-application-state
                 #:quic-connection-datagram-callback
                 #:quic-connection-peer-addr
+                #:quic-connection-error
                 #:quic-connection-role
                 #:quic-connection-stream-complete-callback
                 #:quic-connection-streams
                 #:quic-connection-udp-socket
+                #:quic-consume-stream-data
                 #:quic-frame-error
                 #:quic-get-stream
                 #:quic-log

@@ -408,30 +408,44 @@ silent until the file fails to load."
     (eq t (cl-pnet-quic::quic-peer-stream-allowed-p conn 0))))
 (regression the-receive-window-stops-growing-at-its-ceiling
   "the receive window had no ceiling"
-  ;; Feed the flow-control check the situation it grows on: a window nearly
-  ;; spent, with the peer still sending. It has to stop at the ceiling rather
-  ;; than add another megabyte for ever.
-  (let ((conn (make-quic-connection :role :server)))
-    ;; A window that is all but spent and a peer that has used it all: the case
-    ;; the update exists for, one megabyte short of the ceiling.
-    (setf (cl-pnet-quic::quic-connection-max-data-sent conn)
-          (1- cl-pnet-quic::*quic-max-recv-data*))
-    (setf (cl-pnet-quic::quic-connection-data-received conn)
-          (cl-pnet-quic::quic-connection-max-data-sent conn))
-    (cl-pnet-quic::quic-check-flow-control conn)
-    (eq cl-pnet-quic::*quic-max-recv-data*
-        (cl-pnet-quic::quic-connection-max-data-sent conn))))
+  ;; The connection window slides with consumption, but the unconsumed span
+  ;; stops at its ceiling instead of adding another megabyte for ever.
+  (let* ((conn (make-quic-connection :role :server))
+         (consumed 10000000)
+         (ceiling 100000))
+    (let ((cl-pnet-quic::*quic-max-recv-data* ceiling))
+      (setf (cl-pnet-quic::quic-connection-data-consumed conn) consumed
+            (cl-pnet-quic::quic-connection-max-data-sent conn)
+            (+ consumed 1024)
+            (cl-pnet-quic::quic-connection-data-received conn)
+            (cl-pnet-quic::quic-connection-max-data-sent conn))
+      (cl-pnet-quic::quic-check-flow-control conn)
+      (= (+ consumed ceiling)
+         (cl-pnet-quic::quic-connection-max-data-sent conn)))))
 (regression the-stream-receive-window-stops-growing-at-its-ceiling
   "one stream's receive window had no ceiling"
   (let* ((conn (make-quic-connection :role :server))
+         (stream (cl-pnet-quic::quic-create-stream conn 0))
+         (consumed 10000000)
+         (ceiling 100000))
+    (let ((cl-pnet-quic::*quic-max-recv-stream-data* ceiling))
+      (setf (cl-pnet-quic::quic-stream-recv-consumed stream) consumed
+            (cl-pnet-quic::quic-stream-recv-window stream)
+            (+ consumed 1024)
+            (cl-pnet-quic::quic-stream-recv-offset stream)
+            (cl-pnet-quic::quic-stream-recv-window stream))
+      (cl-pnet-quic::quic-check-stream-flow-control conn stream)
+      (= (+ consumed ceiling)
+         (cl-pnet-quic::quic-stream-recv-window stream)))))
+(regression window-update-checks-wire-room
+  "a partial frame stalled the sender while consumed backlog hid the full window"
+  (let* ((conn (make-quic-connection :role :server))
          (stream (cl-pnet-quic::quic-create-stream conn 0)))
-    (setf (cl-pnet-quic::quic-stream-recv-window stream)
-          (1- cl-pnet-quic::*quic-max-recv-stream-data*))
-    (setf (cl-pnet-quic::quic-stream-recv-offset stream)
-          (cl-pnet-quic::quic-stream-recv-window stream))
+    (setf (cl-pnet-quic::quic-stream-recv-window stream) 100000
+          (cl-pnet-quic::quic-stream-recv-offset stream) 99900
+          (cl-pnet-quic::quic-stream-recv-consumed stream) 50000)
     (cl-pnet-quic::quic-check-stream-flow-control conn stream)
-    (eq cl-pnet-quic::*quic-max-recv-stream-data*
-        (cl-pnet-quic::quic-stream-recv-window stream))))
+    (> (cl-pnet-quic::quic-stream-recv-window stream) 100000)))
 (defun stale-handshake-conn (long)
   "A server connection stuck in :initial, stamped as heard from LONG seconds
 ago - what a spoofed Initial that never completed its handshake leaves."
@@ -995,7 +1009,7 @@ transport writes one."
   ;; last STREAM frame, the peer never got it, and BLOCKED is its plea to hear
   ;; it again.
   (let ((conn (make-quic-connection :role :server)))
-    (setf (cl-pnet-quic::quic-connection-data-received conn)
+    (setf (cl-pnet-quic::quic-connection-data-consumed conn)
           (cl-pnet-quic::quic-connection-max-data-sent conn))
     (cl-pnet-quic::quic-process-frames conn (u8 '(20 64 16 0 0)))
     (and (> (cl-pnet-quic::quic-connection-max-data-sent conn) 1048576)
@@ -1013,7 +1027,7 @@ transport writes one."
   (let* ((conn (make-quic-connection :role :server))
          (stream (cl-pnet-quic::quic-create-stream conn 0)))
     (setf (cl-pnet-quic::quic-stream-recv-window stream) 4096
-          (cl-pnet-quic::quic-stream-recv-offset stream) 4096)
+          (cl-pnet-quic::quic-stream-recv-consumed stream) 4096)
     (cl-pnet-quic::quic-process-frames conn (u8 '(21 0 80 0)))
     (and (> (cl-pnet-quic::quic-stream-recv-window stream) 4096)
          (frame-type-queued-p conn #x11))))
@@ -1317,6 +1331,10 @@ transport writes one."
   (let ((conn (make-quic-connection :role :server)))
     (cl-pnet-quic::quic-record-sent-packet conn 5 100 (list (u8 '(8 0 0 1 65))))
     (setf (second (first (cl-pnet-quic::quic-connection-sent-packets conn))) 0)
+    ;; RFC 9002 6.1: a later packet must be acknowledged before age alone
+    ;; can declare an earlier packet lost; a packet older than largest_acked
+    ;; times out after the loss delay.
+    (setf (cl-pnet-quic::quic-space-largest-acked-pn conn :1rtt) 6)
     (multiple-value-bind (lost eliciting)
         (cl-pnet-quic::quic-detect-lost-packets conn)
       (and (equal (mapcar #'first lost) '(5))
@@ -1879,6 +1897,71 @@ is what an old but otherwise genuine token looks like on the wire."
                 (let ((cl-pnet-quic::*quic-client-trust-store* nil))
                   (null (cl-pnet-quic::quic-verify-peer-certificate-chain
                          (list der) "localhost")))))
+(regression clienthello-offers-supported-groups
+  "supported_groups was missing from the ClientHello"
+  ;; aioquic rejects a ClientHello without supported_groups (0x000a) with
+  ;; missing_extension; it has to name the groups we can actually use.
+  (let* ((conn (make-quic-connection :role :client))
+         (ch (cl-pnet-quic::quic-build-client-hello conn nil))
+         (parsed (cl-pnet-quic::quic-parse-client-hello ch))
+         (groups (getf parsed :supported-groups)))
+    (and (member #x001d groups)
+         (member #x0017 groups))))
+(regression stream-window-slides-as-bytes-are-consumed
+  "the stream and connection windows did not move as data was consumed"
+  (let ((conn (make-quic-connection :role :server))
+        (data (make-array 1048576 :element-type '(unsigned-byte 8)
+                          :initial-element 7)))
+    (cl-pnet-quic::quic-process-frames
+     conn (stream-frame-bytes 0 0 data nil))
+    (let ((stream (cl-pnet-quic::quic-get-stream conn 0)))
+      (cl-pnet-quic::quic-consume-stream-data conn 0 1048576)
+      (and (= 1048576 (cl-pnet-quic::quic-stream-recv-consumed stream))
+           (> (cl-pnet-quic::quic-stream-recv-window stream) 1048576)
+           (> (cl-pnet-quic::quic-connection-max-data-sent conn) 1048576)
+           (= 1048576 (cl-pnet-quic::quic-connection-data-consumed conn))))))
+(regression body-over-two-megabytes-keeps-flowing
+  "a body larger than the 2 MiB stream window stalled"
+  (let ((conn (make-quic-connection :role :server))
+        (chunk (make-array 524288 :element-type '(unsigned-byte 8)
+                          :initial-element 3))
+        (failed nil))
+    (loop for offset from 0 below 4194304 by 524288 do
+      (cl-pnet-quic::quic-process-frames
+       conn (stream-frame-bytes 0 offset chunk nil))
+      (when (close-queued-p conn) (setf failed t))
+      (cl-pnet-quic::quic-consume-stream-data conn 0 (+ offset 524288)))
+    (and (not failed)
+         (= 4194304 (cl-pnet-quic::quic-connection-data-received conn))
+         (= 4194304 (cl-pnet-quic::quic-connection-data-consumed conn))
+         (= 4194304 (cl-pnet-quic::quic-stream-recv-offset
+                     (cl-pnet-quic::quic-get-stream conn 0))))))
+(regression duplicate-stream-frames-do-not-double-count
+  "retransmitted STREAM frames inflated connection flow-control usage"
+  (let ((conn (make-quic-connection :role :server))
+        (a (make-array 100 :element-type '(unsigned-byte 8) :initial-element 1))
+        (b (make-array 100 :element-type '(unsigned-byte 8) :initial-element 2)))
+    (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 a nil))
+    (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 a nil))
+    (let ((after-dup (cl-pnet-quic::quic-connection-data-received conn)))
+      (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 50 b nil))
+      (let ((after-overlap
+              (cl-pnet-quic::quic-connection-data-received conn)))
+        (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 b nil))
+        (and (= 100 after-dup)
+             (= 150 after-overlap)
+             (= 150 (cl-pnet-quic::quic-connection-data-received conn)))))))
+(regression reset-stream-releases-flow-control-credit
+  "a reset stream kept its received bytes accounted against the connection"
+  (let ((conn (make-quic-connection :role :server))
+        (data (make-array 100 :element-type '(unsigned-byte 8)
+                          :initial-element 4)))
+    (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 data nil))
+    ;; RESET_STREAM type 0x04, stream 0, error 0, final size 100.
+    (cl-pnet-quic::quic-process-frames
+     conn (cl-pnet-quic::quic-cat (u8 '(4 0 0))
+                                  (cl-pnet-quic::encode-varint 100)))
+    (= 100 (cl-pnet-quic::quic-connection-data-consumed conn))))
 (regression trusted-peer-certificate-is-accepted
   "a certificate in the trust store was refused"
   (let* ((path (merge-pathnames "server-cert.pem" *test-certs-dir*))
@@ -1893,6 +1976,47 @@ is what an old but otherwise genuine token looks like on the wire."
                      (cl-pnet-quic::*quic-client-trust-store* (list path)))
                 (null (cl-pnet-quic::quic-verify-peer-certificate-chain
                        (list der) "elsewhere.example"))))
+(regression trust-store-loads-every-certificate-in-a-bundle
+  "a PEM bundle only anchored its first certificate"
+  ;; The test CA is the second certificate in the bundle; the chain can only
+  ;; verify if every CERTIFICATE block is loaded.
+  (let* ((dir (merge-pathnames
+               (format nil "quic-bundle-~36R/" (random 1296))
+               #p"/tmp/opencode/"))
+         (file (merge-pathnames "bundle.pem" dir))
+         (leaf (cert-der "test-ca-signed-cert.pem")))
+    (ensure-directories-exist file)
+    (with-open-file (out file :direction :output :element-type '(unsigned-byte 8))
+      (write-sequence (cl-pnet-quic::quic-read-file-octets
+                       (merge-pathnames "server-cert.pem" *test-certs-dir*))
+                      out)
+      (write-sequence (cl-pnet-quic::quic-read-file-octets
+                       (merge-pathnames "test-ca-cert.pem" *test-certs-dir*))
+                      out))
+    (unwind-protect
+         (let ((cl-pnet-quic::*quic-client-trust-store* (list file)))
+           (not (null (cl-pnet-quic::quic-verify-peer-certificate-chain
+                       (list leaf) "localhost"))))
+      (ignore-errors (uiop:delete-directory-tree dir :validate t)))))
+
+(regression trust-store-directory-loads-its-anchors
+  "a directory trust store did not load the certificates in it"
+  (let* ((dir (merge-pathnames
+               (format nil "quic-dir-~36R/" (random 1296))
+               #p"/tmp/opencode/"))
+         (anchor (merge-pathnames "test-ca-cert.pem" dir))
+         (leaf (cert-der "test-ca-signed-cert.pem")))
+    (ensure-directories-exist anchor)
+    (with-open-file (out anchor :direction :output :element-type '(unsigned-byte 8))
+      (write-sequence (cl-pnet-quic::quic-read-file-octets
+                       (merge-pathnames "test-ca-cert.pem" *test-certs-dir*))
+                      out))
+    (unwind-protect
+         (let ((cl-pnet-quic::*quic-client-trust-store* (list dir)))
+           (not (null (cl-pnet-quic::quic-verify-peer-certificate-chain
+                       (list leaf) "localhost"))))
+      (ignore-errors (uiop:delete-directory-tree dir :validate t)))))
+
 (regression qpack-capacity-announced-on-encoder-stream
   "the capacity instruction was not emitted"
   (let ((enc (cl-pnet-http3::make-qpack-encoder)))
@@ -3364,3 +3488,327 @@ upload: the field line has arrived and the body has not finished."
          (fifth (find 5 (cl-pnet-quic::quic-connection-sent-packets conn)
                       :key #'car))
          (zerop (cl-pnet-quic::quic-connection-bytes-in-flight conn)))))
+
+;;; --- HTTP/3 client response completion, routing, authority and state ---
+
+(defun request-stream-headers (conn stream-id)
+  "Decode the HEADERS field section STREAM-ID sent on CONN, or NIL."
+  (let* ((stream (cl-pnet-quic::quic-get-stream conn stream-id))
+         (bytes (and stream (copy-seq (cl-pnet-quic::quic-stream-send-buffer stream)))))
+    (when (and bytes (plusp (length bytes)))
+      (multiple-value-bind (ftype payload consumed)
+          (cl-pnet-http3::h3-decode-frame bytes 0 (length bytes))
+        (declare (ignore consumed))
+        (when (= ftype cl-pnet-http3::+h3-frame-headers+)
+          (cl-pnet-http3::qpack-decode
+           (cl-pnet-http3::make-qpack-decoder) payload))))))
+
+(defun response-stream-frames (h3 body)
+  "HEADERS (200) and DATA (BODY) as the HTTP/3 frames a server sends."
+  (cl-pnet-quic::quic-cat
+   (cl-pnet-http3::h3-encode-frame
+    cl-pnet-http3::+h3-frame-headers+
+    (cl-pnet-http3::qpack-encode
+     (cl-pnet-http3::h3-connection-qpack-encoder h3)
+     (list (cons ":status" "200"))))
+   (cl-pnet-http3::h3-encode-frame
+    cl-pnet-http3::+h3-frame-data+
+    (cl-pnet-http3::h3-string-to-octets body))))
+
+(defun response-state (callback)
+  "A client response STATE whose response callback is CALLBACK."
+  (list :status nil :headers nil :pos 0 :callback callback
+        :collect-body t :body-bytes 0
+        :finished nil :stopped nil :cancelled nil
+        :body (make-array 0 :element-type '(unsigned-byte 8)
+                          :adjustable t :fill-pointer 0)))
+
+(regression client-response-waits-for-contiguous-fin
+  "a response fired while a FIN left a hole in the stream"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (fired nil)
+         (seen-body nil))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3")
+    (cl-pnet-quic::quic-create-stream conn 0)
+    (setf (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3))
+          (response-state
+           (lambda (sid status headers body)
+             (declare (ignore sid status headers))
+             (setf fired t seen-body body))))
+    (let* ((body (response-stream-frames h3 "ok"))
+           (len (length body))
+           (split (- len 2)))
+      (cl-pnet-quic::quic-process-frames
+       conn (stream-frame-bytes 0 split (subseq body split) t))
+      (cl-pnet-quic::quic-process-frames
+       conn (stream-frame-bytes 0 0 (subseq body 0 2) nil))
+      ;; The FIN is at LEN, only two contiguous bytes are here, and the hole
+      ;; must hold the response back rather than fire it truncated.
+      (let ((held (and (not fired)
+                       (null (getf (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3))
+                                   :finished)))))
+        (cl-pnet-quic::quic-process-frames
+         conn (stream-frame-bytes 0 2 (subseq body 2 split) nil))
+        (and held
+             fired
+             (= 200 (getf (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3)) :status))
+             (= 2 (length seen-body))
+             (equalp (cl-pnet-http3::h3-string-to-octets "ok") seen-body))))))
+
+(regression stray-response-stream-does-not-fire-or-create-state
+  "a server-initiated stream was treated as a client response"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (fired nil))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3")
+    (let* ((body (response-stream-frames h3 "stray")))
+      ;; A server-initiated bidi stream (low bits 1) with no response state:
+      ;; neither routing nor completion may create or fire one.
+      (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 1 0 body t))
+      (let ((no-phantom (and (null (gethash 1 (cl-pnet-http3::h3-connection-client-responses h3)))
+                             (not fired))))
+        ;; Even if some state were seeded for a non-request stream, progress
+        ;; must refuse to advance or fire it.
+        (setf (gethash 5 (cl-pnet-http3::h3-connection-client-responses h3))
+              (response-state
+               (lambda (&rest args)
+                 (declare (ignore args))
+                 (setf fired t))))
+        (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 5 0 body t))
+        (let ((state5 (gethash 5 (cl-pnet-http3::h3-connection-client-responses h3))))
+          (and no-phantom
+               (not fired)
+               (null (getf state5 :status))
+               (eq 0 (getf state5 :pos)))))
+      ;; A server-initiated unidirectional stream (low bits 3) is not a
+      ;; client response stream either; a valid control stream must not fire
+      ;; or register client response state.
+      (let ((control (cl-pnet-http3::h3-encode-frame
+                      cl-pnet-http3::+h3-frame-settings+ #())))
+        (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 3 0 control t)))
+      (and (null (gethash 3 (cl-pnet-http3::h3-connection-client-responses h3)))
+           (not fired)))))
+
+(regression client-response-progress-needs-existing-state
+  "response progress created a state for a stream with no response"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (stream (cl-pnet-quic::quic-create-stream conn 0)))
+    (setf (cl-pnet-quic::quic-stream-recv-buffer stream)
+          (recv-buffer (response-stream-frames h3 "phantom")))
+    (cl-pnet-http3::h3-client-response-progress h3 stream 0)
+    (and (null (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3)))
+         (zerop (cl-pnet-quic::quic-stream-recv-consumed stream)))))
+
+(regression connection-response-callback-is-not-a-fallback
+  "the connection-level response callback fired for a stream with none"
+  (let ((h3 (cl-pnet-http3::make-h3-connection :quic-conn nil))
+        (called nil)
+        (state (response-state nil)))
+    (setf (cl-pnet-http3::h3-connection-response-callback h3)
+          (lambda (&rest args)
+            (declare (ignore args))
+            (setf called t)))
+    (setf (getf state :status) 200)
+    (cl-pnet-http3::h3-client-fire-response h3 0 state)
+    (and (not called)
+         (getf state :finished))))
+
+(regression authority-pseudo-header-is-used-from-request
+  "the request's :authority was replaced by the peer address"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn)))
+    (declare (ignore h3))
+    (setf (cl-pnet-quic::quic-connection-peer-addr conn)
+          (list :address "10.0.0.1" :port 4433))
+    (cl-pnet-http3::h3-client-request conn "GET" "/x"
+                                      :authority "example.com:8443")
+    (let ((headers (request-stream-headers conn 0)))
+      (equal (cdr (assoc ":authority" headers :test #'string=))
+             "example.com:8443"))))
+
+(regression default-authority-still-follows-peer-address
+  "default :authority stopped using the server address"
+  (let ((conn (make-quic-connection :role :client)))
+    (setf (cl-pnet-quic::quic-connection-peer-addr conn)
+          (list :address "10.0.0.1" :port 4433))
+    (let ((headers (cl-pnet-http3::h3-client-default-pseudo-headers conn)))
+      (equal (cdr (assoc ":authority" headers :test #'string=))
+             "10.0.0.1:4433"))))
+
+(regression legacy-http3-request-passes-host-as-authority
+  "the legacy HTTP/3 client wrapper did not thread its host as :authority"
+  (let* ((conn (make-quic-connection :role :client))
+         (state (cl-pnet-http3:http3-request
+                 conn "GET" "/x" :host "legacy.example:443" :timeout nil)))
+    (declare (ignore state))
+    (let ((headers (request-stream-headers conn 0)))
+      (equal (cdr (assoc ":authority" headers :test #'string=))
+             "legacy.example:443"))))
+
+;;; --- QUIC/HTTP/3 fatal error propagation ---
+
+(regression quic-abort-handshake-records-first-error-and-notifies
+  "a handshake abort did not record its cause or notify the protocol"
+  (let* ((conn (make-quic-connection :role :client))
+         (alpn "quic-error-abort-test")
+         (seen nil))
+    (quic-register-stream-protocol
+     alpn nil nil
+     :connection-error (lambda (c condition)
+                         (declare (ignore c))
+                         (push condition seen)))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) alpn
+          (quic-connection-state conn) :handshake)
+    (cl-pnet-quic::quic-abort-handshake conn :client "test reason")
+    (let ((err (quic-connection-error conn)))
+      (cl-pnet-quic::quic-note-connection-error conn "later generic close")
+      (and (eq (quic-connection-state conn) :closing)
+           err
+           (search "handshake aborted" (princ-to-string err))
+           (search "test reason" (princ-to-string err))
+           (not (search "later generic close" (princ-to-string err)))
+           (= 2 (length seen))
+           (eq (first seen) err)
+           (eq (second seen) err)))))
+
+(regression quic-client-certificate-refusal-records-and-notifies
+  "a refused server certificate did not record its cause or notify the protocol"
+  (let* ((conn (make-quic-connection :role :client))
+         (alpn "quic-error-cert-test")
+         (seen nil)
+         (der (cert-der "server-cert.pem"))
+         (body (cl-pnet-quic::quic-cat
+                (u8 '(0))
+                (u8 (list (ldb (byte 8 16) (+ 5 (length der)))
+                          (ldb (byte 8 8) (+ 5 (length der)))
+                          (ldb (byte 8 0) (+ 5 (length der)))
+                          (ldb (byte 8 16) (length der))
+                          (ldb (byte 8 8) (length der))
+                          (ldb (byte 8 0) (length der))))
+                der
+                (u8 '(0 0))))
+         (blen (length body))
+         (msg (cl-pnet-quic::quic-cat
+               (u8 (list 11
+                         (ldb (byte 8 16) blen)
+                         (ldb (byte 8 8) blen)
+                         (ldb (byte 8 0) blen)))
+               body)))
+    (quic-register-stream-protocol
+     alpn nil nil
+     :connection-error (lambda (c condition)
+                         (declare (ignore c))
+                         (push condition seen)))
+    (let ((*quic-client-trust-store* nil)
+          (*quic-client-allow-untrusted* nil))
+      (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) alpn
+            (cl-pnet-quic::quic-connection-server-name conn) "localhost"
+            (quic-connection-state conn) :handshake)
+      (let ((accepted (cl-pnet-quic::quic-client-process-certificate
+                       conn msg nil))
+            (err (quic-connection-error conn)))
+        (and (null accepted)
+             err
+             (search "certificate rejected" (princ-to-string err))
+             (= 1 (length seen))
+             (eq (first seen) err))))))
+(regression quic-stateless-reset-records-connection-error
+  "a Stateless Reset closed the connection without recording its cause"
+  (let* ((conn (make-quic-connection :role :client))
+         (token (make-array 16 :element-type '(unsigned-byte 8)
+                            :initial-element 170))
+         (bytes (make-array 21 :element-type '(unsigned-byte 8)
+                            :initial-element 0)))
+    (replace bytes token :start1 5)
+    (push (list :token token)
+          (cl-pnet-quic::quic-connection-connection-ids conn))
+    (let ((handled (cl-pnet-quic::quic-handle-stateless-reset conn bytes))
+          (err (quic-connection-error conn)))
+      (and handled
+           (eq (quic-connection-state conn) :closing)
+           err
+           (search "Stateless Reset" (princ-to-string err))))))
+
+(regression quic-peer-connection-close-records-cause
+  "a peer CONNECTION_CLOSE entered closing without recording its error code"
+  (let ((conn (make-quic-connection :role :client)))
+    (cl-pnet-quic::quic-note-peer-close
+     conn (list (list :connection-close 42)))
+    (let ((err (quic-connection-error conn)))
+      (and (eq (quic-connection-state conn) :closing)
+           err
+           (search "42" (princ-to-string err))))))
+
+(regression h3-connection-error-fails-pending-client-response
+  "a QUIC connection error left an HTTP/3 request waiting for its deadline"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (state (response-state nil))
+         (got nil))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3"
+          (getf state :on-error) (lambda (condition) (setf got condition))
+          (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3)) state)
+    (cl-pnet-quic::quic-note-connection-error conn "test transport failure")
+    (and got
+         (search "test transport failure" (princ-to-string got))
+         (getf state :stopped)
+         (null (gethash 0
+                        (cl-pnet-http3::h3-connection-client-responses h3))))))
+
+(regression reset-stream-fails-pending-h3-response
+  "a peer RESET_STREAM did not fail the pending HTTP/3 response"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (state (response-state nil))
+         (got nil)
+         (stream (cl-pnet-quic::quic-create-stream conn 0)))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3"
+          (getf state :on-error) (lambda (condition) (setf got condition))
+          (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3)) state)
+    (cl-pnet-quic::quic-process-frames
+     conn (quic-cat (cl-pnet-quic::encode-varint #x04)
+                    (cl-pnet-quic::encode-varint 0)
+                    (cl-pnet-quic::encode-varint 7)
+                    (cl-pnet-quic::encode-varint 10)))
+    (and got
+         (search "reset by peer" (princ-to-string got))
+         (getf state :stopped)
+         (null (gethash 0
+                        (cl-pnet-http3::h3-connection-client-responses h3)))
+         (cl-pnet-quic::quic-stream-reset-p conn 0))))
+
+(regression data-frames-are-chunked-at-sixty-four-kilobytes
+  "a body was encoded as one oversized HTTP/3 DATA frame"
+  (let* ((body (make-array 140000 :element-type '(unsigned-byte 8)))
+         (reassembled (make-array 0 :element-type '(unsigned-byte 8)
+                                    :adjustable t :fill-pointer 0))
+         (lengths nil)
+         (pos 0))
+    (dotimes (i (length body))
+      (setf (aref body i) (mod i 251)))
+    (let ((frames (cl-pnet-http3::h3-encode-data-frames body)))
+      (loop while (< pos (length frames))
+            do (multiple-value-bind (ftype payload consumed)
+                   (cl-pnet-http3::h3-decode-frame frames pos)
+                 (if (and (= ftype cl-pnet-http3::+h3-frame-data+)
+                          consumed)
+                     (progn
+                       (push (length payload) lengths)
+                       (dotimes (i (length payload))
+                         (vector-push-extend (aref payload i)
+                                             reassembled))
+                       (incf pos consumed))
+                     (return))))
+      (let ((empty-frame
+              (cl-pnet-http3::h3-encode-data-frames
+               (make-array 0 :element-type '(unsigned-byte 8)))))
+        (multiple-value-bind (etype epayload econs)
+            (cl-pnet-http3::h3-decode-frame empty-frame 0)
+          (and (= pos (length frames))
+               (equal (nreverse lengths) '(65536 65536 8928))
+               (equalp reassembled body)
+               (= etype cl-pnet-http3::+h3-frame-data+)
+               (= 0 (length epayload))
+               (= econs (length empty-frame))))))))

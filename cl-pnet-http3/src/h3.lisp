@@ -445,20 +445,50 @@ whatever had arrived before the reset."
     (remhash push-id (h3-connection-pushes h3))
     frame))
 
-(defun h3-client-default-pseudo-headers (conn)
+(defun h3-client-default-pseudo-headers (conn &optional authority)
   "RFC 9114 section 4.3.1: requests need :scheme and :authority as well as
-:method and :path. Authority defaults to the server address we connected to."
+:method and :path. When AUTHORITY is given it is the request's origin
+authority (the URL host, with a port only when it is not 443); otherwise
+authority defaults to the server address we connected to."
   (let* ((peer (quic-connection-peer-addr conn))
          (host (getf peer :address))
          (port (getf peer :port))
-         (authority (if (and host port) (format nil "~A:~A" host port)
-                        (and (stringp host) host))))
+         (authority (or authority
+                        (if (and host port) (format nil "~A:~A" host port)
+                            (and (stringp host) host)))))
     (append (list (cons ":scheme" "https"))
             (when authority (list (cons ":authority" authority))))))
 
 
+(defparameter *h3-data-frame-chunk-size* 65536
+  "Largest DATA payload written into one HTTP/3 DATA frame.
+A single DATA frame larger than the peer's stream flow-control window
+deadlocks both ends: the receiver cannot decode the frame until its bytes are
+contiguous, and the sender cannot send the rest until the receiver consumes
+some. Splitting a body into frames keeps each one decodable inside a window
+and also gives :on-data subscribers meaningful chunks instead of megabytes.")
+
+(defun h3-encode-data-frames (body-bytes)
+  "BODY-BYTES as one or more DATA frames, each at most the chunk size.
+An empty body still produces one empty DATA frame, preserving the shape a
+caller expects when it sends a final empty DATA frame."
+  (let ((len (length body-bytes))
+        (chunk *h3-data-frame-chunk-size*))
+    (cond ((zerop len)
+           (h3-encode-frame +h3-frame-data+ body-bytes))
+          ((<= len chunk)
+           (h3-encode-frame +h3-frame-data+ body-bytes))
+          (t
+           (let ((frames nil))
+             (loop for start from 0 below len by chunk
+                   for end = (min len (+ start chunk))
+                   do (push (h3-encode-frame +h3-frame-data+
+                                             (subseq body-bytes start end))
+                            frames))
+             (apply #'quic-cat (nreverse frames)))))))
+
 (defun h3-send-request (h3-conn stream-id method path headers
-                        &optional body capsules tunnel)
+                        &optional body capsules tunnel &key authority)
   "Send HTTP/3 request on STREAM-ID via QUIC. HEADERS is list of (name . value).
 The pseudo-header fields the method needs are added here: a request without
 :scheme is malformed (RFC 9114 4.3.1), and the server is entitled to refuse it.
@@ -472,7 +502,7 @@ TUNNEL says the stream becomes a tunnel after the response (Extended CONNECT,
 RFC 9220 section 3): the field section must not end the stream, because the
 tunnelled protocol writes to it afterwards."
   (let* ((pseudo (h3-client-default-pseudo-headers
-                  (h3-connection-quic-conn h3-conn)))
+                  (h3-connection-quic-conn h3-conn) authority))
          (all-headers (append pseudo
                               (list (cons ":method" method) (cons ":path" path))
                               headers
@@ -492,9 +522,9 @@ tunnelled protocol writes to it afterwards."
                            ;; protocol that follows the handshake.
                            :fin (and (null body) (not capsules) (not tunnel)))
     (let ((result (when body-bytes
-                    (let ((data-frame
-                            (h3-encode-frame +h3-frame-data+ body-bytes)))
-                      (h3-send-body-bytes h3-conn stream-id data-frame :fin t)))))
+                    (h3-send-body-bytes h3-conn stream-id
+                                        (h3-encode-data-frames body-bytes)
+                                        :fin t))))
       ;; The second value is the request body's octet count, for upload
       ;; progress; callers that ignore it see the same result as before.
       (values result (if body-bytes (length body-bytes) 0)))))
@@ -514,9 +544,9 @@ request does. A response that announces it may only be a 2xx or a 101."
     (quic-send-stream-data (h3-connection-quic-conn h3-conn) stream-id headers-frame
                            :fin (and (null body) (not capsules)))
     (when body
-      (let* ((body-bytes (h3-body-octets body))
-             (data-frame (h3-encode-frame +h3-frame-data+ body-bytes)))
-        (h3-send-body-bytes h3-conn stream-id data-frame :fin t)))))
+      (let ((body-bytes (h3-body-octets body)))
+        (h3-send-body-bytes h3-conn stream-id
+                            (h3-encode-data-frames body-bytes) :fin t)))))
 
 (defun h3-body-octets (body)
   "BODY as the octets a DATA frame carries.
@@ -552,9 +582,9 @@ peer's flow-control window is smaller than the body."
 
 (defun h3-send-body-chunk (h3-conn stream-id chunk)
   "Send a body chunk (DATA frame) without FIN. Use for streaming."
-  (let* ((body-bytes (h3-body-octets chunk))
-         (data-frame (h3-encode-frame +h3-frame-data+ body-bytes)))
-    (h3-send-body-bytes h3-conn stream-id data-frame)))
+  (let ((body-bytes (h3-body-octets chunk)))
+    (h3-send-body-bytes h3-conn stream-id
+                        (h3-encode-data-frames body-bytes))))
 
 (defun h3-end-body (h3-conn stream-id)
   "Finish a body that is written after its field section, with no further bytes.
@@ -569,9 +599,9 @@ is what the peer's parser needs in order to finish the capsule it is holding."
 
 (defun h3-send-body-final (h3-conn stream-id chunk)
   "Send final body chunk with FIN. Ends the response stream."
-  (let* ((body-bytes (h3-body-octets chunk))
-         (data-frame (h3-encode-frame +h3-frame-data+ body-bytes)))
-    (h3-send-body-bytes h3-conn stream-id data-frame :fin t)))
+  (let ((body-bytes (h3-body-octets chunk)))
+    (h3-send-body-bytes h3-conn stream-id
+                        (h3-encode-data-frames body-bytes) :fin t)))
 
 ;; Defined here rather than next to the other HTTP/3 constants below:
 ;; H3-CHECK-ONE-FIELD (which validates against it) comes first in the file.
@@ -843,7 +873,12 @@ quic-note-stream-progress, which runs before FIN state is recorded)."
   (let ((h3 (quic-connection-application-state conn)))
     (when (and h3 (eq (h3-connection-role h3) :client))
       (let ((stream (quic-get-stream conn stream-id)))
-        (when stream
+        ;; Only a client request stream has a response state. Do not create
+        ;; one for a server push stream or any stray stream that happens to
+        ;; finish; pushes have their own completion path below.
+        (when (and stream
+                   (zerop (logand stream-id 3))
+                   (gethash stream-id (h3-connection-client-responses h3)))
           (h3-client-response-progress h3 stream stream-id))
         ;; A push stream carries a response of its own, not the request's.
         (when (gethash stream-id (h3-connection-uni-pushes h3))
@@ -927,7 +962,8 @@ more control-stream data."
 
 (defun h3-client-request (conn method path &key headers body callback capsules
                                               tunnel on-headers on-data on-error
-                                              (collect-body t) body-limit)
+                                              (collect-body t) body-limit
+                                              authority)
   "Send an HTTP/3 request from a client. Returns the stream ID or NIL when
 the connection is draining past our next stream, and as a second value the
 request body's octet count. TUNNEL keeps the stream open after the field
@@ -942,7 +978,6 @@ does not apply then); the CALLBACK receives NIL for the body."
          (sid (h3-client-next-bidi h3)))
     (unless sid (return-from h3-client-request nil))
     (h3-client-open-control h3 conn)
-    (when callback (setf (h3-connection-response-callback h3) callback))
     (setf (gethash sid (h3-connection-client-responses h3))
           (list :status nil :headers nil :pos 0
                 :method method :callback callback
@@ -962,7 +997,8 @@ does not apply then); the CALLBACK receives NIL for the body."
                          headers
                          body
                          capsules
-                         tunnel)
+                         tunnel
+                         :authority authority)
       (declare (ignore result))
       (values sid body-total))))
 
@@ -1175,12 +1211,38 @@ any prior handler. NIL unbinds SOCK and lets it fall back to the global."
            (0 (h3-server-request-progress h3 stream stream-id))))
         ;; client role: server-initiated uni (3) and bidi (1) streams
         ((eq (quic-connection-role conn) :client)
+         ;; Server-initiated uni (3) streams carry push/control/QPACK; only
+         ;; our own client-initiated bidi (0) streams carry responses. A
+         ;; server-initiated bidi (1) is not a HTTP/3 client response stream.
          (case (logand stream-id 3)
            (3 (h3-server-uni-progress h3 stream stream-id))
-           ;; server-initiated bidi (1) and our own request streams (0),
-           ;; where the response arrives
-           (1 (h3-client-response-progress h3 stream stream-id))
            (0 (h3-client-response-progress h3 stream stream-id))))))))
+
+;;; Bridge QUIC connection and stream errors into HTTP/3 callbacks. QUIC
+;;; itself only records the error and calls these hooks; HTTP/3 owns what a
+;;; pending request/response should see.
+
+(defun h3-client-connection-error (conn condition)
+  "Fail every pending HTTP/3 client response on CONN with CONDITION."
+  (let ((h3 (quic-connection-application-state conn)))
+    (when (and h3 (eq (h3-connection-role h3) :client))
+      (let ((states nil))
+        (maphash (lambda (stream-id state)
+                   (push (cons stream-id state) states))
+                 (h3-connection-client-responses h3))
+        (dolist (pair states)
+          (h3-client-fail-stream h3 (car pair) (cdr pair) condition)))))
+  nil)
+
+(defun h3-client-stream-reset (conn stream-id error-code condition)
+  "Fail the pending HTTP/3 client response on STREAM-ID when the peer resets it."
+  (declare (ignore error-code))
+  (let ((h3 (quic-connection-application-state conn)))
+    (when (and h3 (eq (h3-connection-role h3) :client))
+      (let ((state (gethash stream-id (h3-connection-client-responses h3))))
+        (when state
+          (h3-client-fail-stream h3 stream-id state condition)))))
+  nil)
 
 ;; HTTP/3 is one stream protocol among any that register themselves.
 (quic-register-stream-protocol
@@ -1190,7 +1252,9 @@ any prior handler. NIL unbinds SOCK and lets it fall back to the global."
    (h3-register-server-handler sock nil))
  :server-init #'h3-server-ensure-conn
  :client-init #'h3-client-ensure-conn
- :stream-progress #'h3-note-stream-progress)
+ :stream-progress #'h3-note-stream-progress
+ :connection-error #'h3-client-connection-error
+ :stream-reset #'h3-client-stream-reset)
 
 (defun h3-server-dispatch (h3 method path headers body)
   "Route one request. Returns (values status headers body)."
@@ -1447,6 +1511,11 @@ application that owns it."
       ;; The answer may have upgraded the stream, and the same batch of bytes
       ;; can carry the first frames of the tunnelled protocol.
       (h3-server-feed-ws-data h3 stream stream-id)
+      ;; The protocol layer has accepted the contiguous request bytes into
+      ;; its reassembly buffer; return flow-control credit so an upload
+      ;; larger than one stream window can finish arriving.
+      (quic-consume-stream-data (h3-connection-quic-conn h3) stream-id
+                                (quic-stream-contiguous stream))
       answered)))
 
 (defun h3-server-request (h3 conn stream-id stream)
@@ -1785,64 +1854,67 @@ callback fires once, on FIN."
     ;; Our request was cancelled, so the response will never be wanted.
     ;; Check before creating a fallback state, or a cancelled or failed stream
     ;; resurrects an empty entry when later bytes arrive.
+    ;; Only client-initiated bidi request streams carry responses. A stray
+    ;; frame on any other stream must not create a phantom response.
+    (unless (zerop (logand stream-id 3))
+      (return-from h3-client-response-progress nil))
     (when (h3-stream-cancelled-p h3 (h3-connection-quic-conn h3) stream-id)
       (return-from h3-client-response-progress nil))
-    (let* ((state (or (gethash stream-id (h3-connection-client-responses h3))
-                    (setf (gethash stream-id (h3-connection-client-responses h3))
-                        (list :status nil :headers nil :pos 0
-                              :capsule nil :capsule-p nil
-                              :collect-body t :body-bytes 0
-                              :headers-delivered nil :finished nil
-                              :stopped nil :cancelled nil
-                              :body (make-array 0 :element-type '(unsigned-byte 8)
-                                                  :adjustable t :fill-pointer 0)))))
-           (pos (getf state :pos)))
-    ;; A field section that arrived before the peer's encoder stream filled
-    ;; its table is held, not dropped (RFC 9204 2.1.2).
-    (when (gethash stream-id (h3-connection-blocked-sections h3))
-      (h3-client-retry-blocked h3 stream-id state))
-    (when (getf state :stopped)
-      (return-from h3-client-response-progress nil))
-    (setf (getf state :pos)
-          (h3-decode-response-frames h3 stream-id state buf pos avail))
-    (when (getf state :stopped)
-      (return-from h3-client-response-progress nil))
-    ;; An Extended CONNECT response (RFC 9220) is a 101/2xx whose stream stays
-    ;; open for the tunnelled protocol. When the client installed a handoff for
-    ;; this stream, the handoff decides: T takes the stream as a tunnel (the
-    ;; callbacks are installed and the ordinary response callback is not fired),
-    ;; NIL leaves it as an ordinary response. Once the tunnel callbacks are
-    ;; installed the stream is a tunnel for the rest of its life: DATA frames
-    ;; go to the tunnel, and the stream's end is the tunnel's close.
-    (cond
-      ((gethash stream-id (h3-connection-ws-data-callbacks h3))
-       (when (quic-stream-fin-offset stream)
-         (let ((close-callback (gethash stream-id
-                                        (h3-connection-ws-close-callbacks h3))))
-           (h3-remove-stream-ws-callbacks h3 stream-id)
-           (when close-callback (funcall close-callback)))))
-      ((and (h3-connection-client-tunnel-handoff h3)
-            (getf state :status))
-       (let ((accepted (funcall (h3-connection-client-tunnel-handoff h3)
-                                stream-id (getf state :status)
-                                (getf state :headers) state)))
-         (h3-client-clear-tunnel-handoff h3)
-         (when accepted
-           (h3-client-install-deferred-upgrades h3)
-           (return-from h3-client-response-progress nil)))
-       (when (quic-stream-fin-offset stream)
-         (let ((truncated (h3-finish-capsule-body h3 stream-id)))
-           (cond (truncated
-                  (quic-log :warn "H3: capsule body on stream ~A: ~A"
-                            stream-id (slot-value truncated 'reason)))
-                 (t (h3-client-fire-response h3 stream-id state))))))
-      (t
-       (when (quic-stream-fin-offset stream)
-         (let ((truncated (h3-finish-capsule-body h3 stream-id)))
-           (cond (truncated
-                  (quic-log :warn "H3: capsule body on stream ~A: ~A"
-                            stream-id (slot-value truncated 'reason)))
-                 (t (h3-client-fire-response h3 stream-id state))))))))))
+    (let* ((state (gethash stream-id (h3-connection-client-responses h3)))
+           (pos (and state (getf state :pos))))
+      (unless state
+        (return-from h3-client-response-progress nil))
+      ;; A field section that arrived before the peer's encoder stream filled
+      ;; its table is held, not dropped (RFC 9204 2.1.2).
+      (when (gethash stream-id (h3-connection-blocked-sections h3))
+        (h3-client-retry-blocked h3 stream-id state))
+      (when (getf state :stopped)
+        (return-from h3-client-response-progress nil))
+      (let ((new-pos (h3-decode-response-frames h3 stream-id state buf pos avail)))
+        (setf (getf state :pos) new-pos)
+        ;; Byte frames decoded for this response are consumed: return the
+        ;; stream/connection window credit so bodies larger than one window
+        ;; keep arriving instead of stalling at its ceiling.
+        (quic-consume-stream-data (h3-connection-quic-conn h3) stream-id
+                                  new-pos))
+      (when (getf state :stopped)
+        (return-from h3-client-response-progress nil))
+      ;; An Extended CONNECT response (RFC 9220) is a 101/2xx whose stream stays
+      ;; open for the tunnelled protocol. When the client installed a handoff for
+      ;; this stream, the handoff decides: T takes the stream as a tunnel (the
+      ;; callbacks are installed and the ordinary response callback is not fired),
+      ;; NIL leaves it as an ordinary response. Once the tunnel callbacks are
+      ;; installed the stream is a tunnel for the rest of its life: DATA frames
+      ;; go to the tunnel, and the stream's end is the tunnel's close.
+      (cond
+        ((gethash stream-id (h3-connection-ws-data-callbacks h3))
+         (when (quic-stream-complete-p stream)
+           (let ((close-callback (gethash stream-id
+                                          (h3-connection-ws-close-callbacks h3))))
+             (h3-remove-stream-ws-callbacks h3 stream-id)
+             (when close-callback (funcall close-callback)))))
+        ((and (h3-connection-client-tunnel-handoff h3)
+              (getf state :status))
+         (let ((accepted (funcall (h3-connection-client-tunnel-handoff h3)
+                                  stream-id (getf state :status)
+                                  (getf state :headers) state)))
+           (h3-client-clear-tunnel-handoff h3)
+           (when accepted
+             (h3-client-install-deferred-upgrades h3)
+             (return-from h3-client-response-progress nil)))
+         (when (quic-stream-complete-p stream)
+           (let ((truncated (h3-finish-capsule-body h3 stream-id)))
+             (cond (truncated
+                    (quic-log :warn "H3: capsule body on stream ~A: ~A"
+                              stream-id (slot-value truncated 'reason)))
+                   (t (h3-client-fire-response h3 stream-id state))))))
+        (t
+         (when (quic-stream-complete-p stream)
+           (let ((truncated (h3-finish-capsule-body h3 stream-id)))
+             (cond (truncated
+                    (quic-log :warn "H3: capsule body on stream ~A: ~A"
+                              stream-id (slot-value truncated 'reason)))
+                   (t (h3-client-fire-response h3 stream-id state))))))))))
 
 (defun h3-client-fold-headers (h3 stream-id state decoded)
   "Fold one decoded response field section into STATE.  Interim 1xx sections
@@ -1992,8 +2064,7 @@ never finish) in this client while the server had long since sent it."
   "Invoke the client response callback once for STREAM-ID."
   (unless (or (getf state :finished) (getf state :stopped) (getf state :cancelled))
     (setf (getf state :finished) t)
-    (let ((cb (or (getf state :callback)
-                  (h3-connection-response-callback h3)))
+    (let ((cb (getf state :callback))
           (body (if (getf state :collect-body t)
                     (copy-seq (getf state :body))
                     nil)))
@@ -2007,4 +2078,6 @@ never finish) in this client while the server had long since sent it."
          (avail (quic-stream-contiguous stream))
          (state (h3-uni-state h3 stream-id)))
     (when (h3-uni-read-type buf state avail)
-      (setf (second state) (h3-uni-dispatch h3 stream-id buf state avail)))))
+      (setf (second state) (h3-uni-dispatch h3 stream-id buf state avail))
+      (quic-consume-stream-data (h3-connection-quic-conn h3) stream-id
+                                (second state)))))

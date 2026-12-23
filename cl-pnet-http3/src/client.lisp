@@ -39,6 +39,7 @@
                       connection method uri
                       :headers (or headers '())
                       :body body
+                      :authority (when (and host (plusp (length host))) host)
                       :callback (lambda (sid status hdrs body)
                                   (declare (ignore sid))
                                   (%deliver state status hdrs body)))))
