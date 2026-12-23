@@ -414,7 +414,11 @@ An HTTP/3 request that is abandoned has to be said so. Without the frame the
 peer keeps the request alive and its buffers with it, and a client that
 abandoned a request still has its response state growing. Anything we had
 buffered for the stream is dropped here: it is a request we no longer want."
-  (let ((conn (h3-connection-quic-conn h3)))
+  (let* ((conn (h3-connection-quic-conn h3))
+         (state (gethash stream-id (h3-connection-client-responses h3))))
+    (when state
+      (setf (getf state :cancelled) t
+            (getf state :stopped) t))
     (quic-send-reset-stream conn stream-id error-code)
     (remhash stream-id (h3-connection-client-responses h3))
     (remhash stream-id (h3-connection-pending-requests h3))
@@ -476,7 +480,8 @@ tunnelled protocol writes to it afterwards."
                               ;; section, and only when asked for.
                               (if capsules (list (h3-capsule-protocol-header)) '())))
          (qpack-bytes (qpack-encode (h3-connection-qpack-encoder h3-conn) all-headers))
-         (headers-frame (h3-encode-frame +h3-frame-headers+ qpack-bytes)))
+         (headers-frame (h3-encode-frame +h3-frame-headers+ qpack-bytes))
+         (body-bytes (when body (h3-body-octets body))))
     (quic-send-stream-data (h3-connection-quic-conn h3-conn) stream-id headers-frame
                            ;; A capsule body is written after the field section, so
                            ;; the request cannot be finished at the head even
@@ -486,9 +491,13 @@ tunnelled protocol writes to it afterwards."
                            ;; A tunnel is the same: its stream stays open for the
                            ;; protocol that follows the handshake.
                            :fin (and (null body) (not capsules) (not tunnel)))
-    (when body
-      (let ((data-frame (h3-encode-frame +h3-frame-data+ (h3-body-octets body))))
-        (h3-send-body-bytes h3-conn stream-id data-frame :fin t)))))
+    (let ((result (when body-bytes
+                    (let ((data-frame
+                            (h3-encode-frame +h3-frame-data+ body-bytes)))
+                      (h3-send-body-bytes h3-conn stream-id data-frame :fin t)))))
+      ;; The second value is the request body's octet count, for upload
+      ;; progress; callers that ignore it see the same result as before.
+      (values result (if body-bytes (length body-bytes) 0)))))
 
 (defun h3-send-response (h3-conn stream-id status headers &optional body capsules)
   "Send HTTP/3 response via control stream (out-of-band) + request stream.
@@ -917,10 +926,18 @@ more control-stream data."
     (incf (h3-connection-next-bidi h3) 4)))
 
 (defun h3-client-request (conn method path &key headers body callback capsules
-                                              tunnel)
+                                              tunnel on-headers on-data on-error
+                                              (collect-body t) body-limit)
   "Send an HTTP/3 request from a client. Returns the stream ID or NIL when
-the connection is draining past our next stream. TUNNEL keeps the stream open
-after the field section (Extended CONNECT, RFC 9220)."
+the connection is draining past our next stream, and as a second value the
+request body's octet count. TUNNEL keeps the stream open after the field
+section (Extended CONNECT, RFC 9220).
+
+ON-HEADERS, when given, is called once with (STATUS HEADERS) for the final
+response head, before any ON-DATA call.  ON-DATA gets each DATA payload as it
+arrives.  ON-ERROR gets a condition when a per-stream check (BODY-LIMIT)
+fails.  COLLECT-BODY NIL does not accumulate the response body (BODY-LIMIT
+does not apply then); the CALLBACK receives NIL for the body."
   (let* ((h3 (h3-client-ensure-conn conn))
          (sid (h3-client-next-bidi h3)))
     (unless sid (return-from h3-client-request nil))
@@ -928,6 +945,11 @@ after the field section (Extended CONNECT, RFC 9220)."
     (when callback (setf (h3-connection-response-callback h3) callback))
     (setf (gethash sid (h3-connection-client-responses h3))
           (list :status nil :headers nil :pos 0
+                :method method :callback callback
+                :on-headers on-headers :on-data on-data :on-error on-error
+                :collect-body collect-body :body-limit body-limit
+                :body-bytes 0 :headers-delivered nil :trailers nil
+                :finished nil :stopped nil :cancelled nil
                 :body (make-array 0 :element-type '(unsigned-byte 8)
                                   :adjustable t :fill-pointer 0)))
     ;; The caller's headers only: h3-send-request adds :scheme and :authority
@@ -935,12 +957,14 @@ after the field section (Extended CONNECT, RFC 9220)."
     ;; :scheme fields, which a conformant server rejects as a malformed field
     ;; section - so this entry point, the one an application calls, could not
     ;; make a request that any server would answer.
-    (h3-send-request h3 sid method path
-                     headers
-                     body
-                     capsules
-                     tunnel)
-    sid))
+    (multiple-value-bind (result body-total)
+        (h3-send-request h3 sid method path
+                         headers
+                         body
+                         capsules
+                         tunnel)
+      (declare (ignore result))
+      (values sid body-total))))
 
 (defun h3-client-ws-request (conn method path &key headers callback data-callback close-callback)
   "Client: send METHOD on a request stream and, when the peer upgrades it,
@@ -1694,12 +1718,13 @@ send literals (RFC 9204 section 4.4.1)."
 PUSH says whether this is a push stream: a PUSH_PROMISE belongs on a request
 stream and never on a push stream, and a PRIORITY_UPDATE on neither
 (RFC 9114 section 8.2.1, RFC 9214 section 4.1). Returns the new position."
-  (loop while (< pos avail) do
+  (loop while (and (< pos avail)
+                   (not (and (not push) (getf state :stopped)))) do
     (multiple-value-bind (ftype payload consumed)
         (h3-decode-frame buf pos avail)
       (unless ftype (return))
       (cond ((= ftype +h3-frame-headers+)
-             (unless (h3-client-absorb-headers h3 state payload)
+             (unless (h3-client-absorb-headers h3 stream-id state payload)
                (h3-hold-blocked-section h3 stream-id payload)))
             ((= ftype +h3-frame-data+)
              ;; A stream upgraded with extended CONNECT carries the tunnelled
@@ -1714,7 +1739,7 @@ stream and never on a push stream, and a PRIORITY_UPDATE on neither
                  ((h3-response-body-is-capsules h3 state)
                   (h3-absorb-capsules h3 stream-id payload nil))
                  (t
-                  (h3-client-absorb-data state payload)))))
+                  (h3-client-absorb-data h3 stream-id state payload)))))
             ((= ftype +h3-frame-priority-update+)
              (error 'h3-frame-unexpected
                     :reason "PRIORITY_UPDATE on a response stream"))
@@ -1756,23 +1781,32 @@ callback fires once, on FIN."
          ;; jumps to the highest byte received and hides a hole left by a
          ;; lost packet.  Parsing across that hole read zeroes as frames,
          ;; which both corrupted the body and desynchronised the parse.
-         (avail (quic-stream-contiguous stream))
-         (state (or (gethash stream-id (h3-connection-client-responses h3))
+         (avail (quic-stream-contiguous stream)))
+    ;; Our request was cancelled, so the response will never be wanted.
+    ;; Check before creating a fallback state, or a cancelled or failed stream
+    ;; resurrects an empty entry when later bytes arrive.
+    (when (h3-stream-cancelled-p h3 (h3-connection-quic-conn h3) stream-id)
+      (return-from h3-client-response-progress nil))
+    (let* ((state (or (gethash stream-id (h3-connection-client-responses h3))
                     (setf (gethash stream-id (h3-connection-client-responses h3))
                         (list :status nil :headers nil :pos 0
                               :capsule nil :capsule-p nil
-                                :body (make-array 0 :element-type '(unsigned-byte 8)
+                              :collect-body t :body-bytes 0
+                              :headers-delivered nil :finished nil
+                              :stopped nil :cancelled nil
+                              :body (make-array 0 :element-type '(unsigned-byte 8)
                                                   :adjustable t :fill-pointer 0)))))
-         (pos (getf state :pos)))
+           (pos (getf state :pos)))
     ;; A field section that arrived before the peer's encoder stream filled
     ;; its table is held, not dropped (RFC 9204 2.1.2).
     (when (gethash stream-id (h3-connection-blocked-sections h3))
       (h3-client-retry-blocked h3 stream-id state))
-    ;; Our request was cancelled, so the response will never be wanted.
-    (when (h3-stream-cancelled-p h3 (h3-connection-quic-conn h3) stream-id)
+    (when (getf state :stopped)
       (return-from h3-client-response-progress nil))
     (setf (getf state :pos)
           (h3-decode-response-frames h3 stream-id state buf pos avail))
+    (when (getf state :stopped)
+      (return-from h3-client-response-progress nil))
     ;; An Extended CONNECT response (RFC 9220) is a 101/2xx whose stream stays
     ;; open for the tunnelled protocol. When the client installed a handoff for
     ;; this stream, the handoff decides: T takes the stream as a tunnel (the
@@ -1808,20 +1842,48 @@ callback fires once, on FIN."
            (cond (truncated
                   (quic-log :warn "H3: capsule body on stream ~A: ~A"
                             stream-id (slot-value truncated 'reason)))
-                 (t (h3-client-fire-response h3 stream-id state)))))))))
+                 (t (h3-client-fire-response h3 stream-id state))))))))))
 
-(defun h3-client-absorb-headers (h3 state payload)
-  "Decode a HEADERS frame's QPACK block into STATE (:status :headers).
+(defun h3-client-fold-headers (h3 stream-id state decoded)
+  "Fold one decoded response field section into STATE.  Interim 1xx sections
+are discarded, the final section sets the response and fires ON-HEADERS once,
+and later field sections are trailers."
+  (declare (ignore h3 stream-id))
+  (when (getf state :stopped)
+    (return-from h3-client-fold-headers nil))
+  (let* ((status-entry (find ":status" decoded
+                             :key #'car :test #'string-equal))
+         (code (and status-entry
+                    (parse-integer (cdr status-entry) :junk-allowed t)))
+         (interim (and code (>= code 100) (< code 200) (/= code 101))))
+    (cond
+      (interim nil)
+      ((getf state :status)
+       ;; Trailers: keep them apart from the final response headers.
+       (dolist (h decoded)
+         (unless (string= (car h) ":status")
+           (push h (getf state :trailers)))))
+      (t
+       (setf (getf state :status) code
+             (getf state :headers)
+             (loop for h in decoded
+                   unless (string= (car h) ":status")
+                     collect (cons (car h) (cdr h))))
+       (unless (getf state :headers-delivered)
+         (setf (getf state :headers-delivered) t)
+         (let ((cb (getf state :on-headers)))
+           (when cb
+             (funcall cb code (copy-list (getf state :headers)))))))))
+  t)
+
+(defun h3-client-absorb-headers (h3 stream-id state payload)
+  "Decode a HEADERS frame's QPACK block into STATE.
 Returns T when the section was understood, NIL when it is blocked waiting
 for the peer's encoder stream."
   (let ((decoded (qpack-decode (h3-connection-qpack-decoder h3) payload)))
     (when (eq decoded :blocked) (return-from h3-client-absorb-headers nil))
     (h3-send-qpack-ack h3)
-    (dolist (h decoded)
-      (cond ((string= (car h) ":status")
-             (setf (getf state :status) (parse-integer (cdr h) :junk-allowed t)))
-            (t (push h (getf state :headers)))))
-    (setf (getf state :headers) (nreverse (getf state :headers)))
+    (h3-client-fold-headers h3 stream-id state decoded)
     t))
 
 (defun h3-absorb-decoded-headers (state decoded)
@@ -1840,10 +1902,11 @@ stream has delivered the entries it was waiting for."
         (decoded-all nil))
     (when pending
       (dolist (payload pending)
-        (let ((decoded (qpack-decode decoder payload)))
-          (unless (eq decoded :blocked)
-            (h3-absorb-decoded-headers state decoded)
-            (setf decoded-all t))))
+        (unless (getf state :stopped)
+          (let ((decoded (qpack-decode decoder payload)))
+            (unless (eq decoded :blocked)
+              (h3-client-fold-headers h3 stream-id state decoded)
+              (setf decoded-all t)))))
       (when decoded-all
         (remhash stream-id (h3-connection-blocked-sections h3))))
     decoded-all))
@@ -1880,29 +1943,63 @@ follow it carry capsules and the field section is not in hand for each one."
               (getf state :capsule-p)
               (h3-capsule-protocol-p (getf state :headers))))))
 
-(defun h3-client-absorb-data (state payload)
-  "Append a DATA frame payload to STATE's body.
+(defun h3-client-fail-stream (h3 stream-id state condition)
+  "Fail STREAM-ID with CONDITION, reset it and stop its callbacks."
+  (unless (or (getf state :stopped) (getf state :finished))
+    (setf (getf state :stopped) t)
+    (ignore-errors (h3-cancel-request h3 stream-id 0))
+    (let ((cb (getf state :on-error)))
+      (when cb (funcall cb condition))))
+  nil)
+
+(defun h3-client-absorb-data (h3 stream-id state payload)
+  "Deliver a DATA frame payload to STATE and, when collecting, append it.
 
 Grow the buffer geometrically, not by exactly the payload on every frame: a
 300 MiB body arrives in hundreds of thousands of DATA frames, and
 adjust-array to the exact new length reallocated and copied the whole body
 once per frame - quadratic work that made a large response take minutes (or
 never finish) in this client while the server had long since sent it."
-  (let* ((body (getf state :body))
-         (old (fill-pointer body))
+  (when (getf state :stopped)
+    (return-from h3-client-absorb-data nil))
+  (let* ((collect (getf state :collect-body t))
+         (limit (and collect (getf state :body-limit)))
          (n (length payload))
-         (needed (+ old n)))
-    (when (> needed (array-total-size body))
-      (adjust-array body (max needed (* 2 (array-total-size body)))))
-    (setf (fill-pointer body) needed)
-    (replace body payload :start1 old)))
+         (total (+ (getf state :body-bytes 0) n)))
+    (when (and limit (> total limit))
+      (return-from h3-client-absorb-data
+        (h3-client-fail-stream
+         h3 stream-id state
+         (make-condition 'simple-error
+                         :format-control "body exceeds ~D bytes"
+                         :format-arguments (list limit)))))
+    (when collect
+      (setf (getf state :body-bytes) total))
+    (let ((data-cb (getf state :on-data)))
+      (when data-cb
+        (funcall data-cb payload)))
+    (when (and collect (not (getf state :stopped)))
+      (let* ((body (getf state :body))
+             (old (fill-pointer body))
+             (needed (+ old n)))
+        (when (> needed (array-total-size body))
+          (adjust-array body (max needed (* 2 (array-total-size body)))))
+        (setf (fill-pointer body) needed)
+        (replace body payload :start1 old))))
+  nil)
 
 (defun h3-client-fire-response (h3 stream-id state)
   "Invoke the client response callback once for STREAM-ID."
-  (let ((cb (h3-connection-response-callback h3)))
-    (when cb
-      (funcall cb stream-id (getf state :status) (getf state :headers)
-               (copy-seq (getf state :body))))))
+  (unless (or (getf state :finished) (getf state :stopped) (getf state :cancelled))
+    (setf (getf state :finished) t)
+    (let ((cb (or (getf state :callback)
+                  (h3-connection-response-callback h3)))
+          (body (if (getf state :collect-body t)
+                    (copy-seq (getf state :body))
+                    nil)))
+      (when cb
+        (funcall cb stream-id (getf state :status) (getf state :headers)
+                 body)))))
 
 (defun h3-server-uni-progress (h3 stream stream-id)
   "Forward newly arrived bytes on a client uni stream to the H3 engine."
