@@ -14,15 +14,18 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux (${{ matrix.lisp }})
+    name: Linux (${{ matrix.lisp }}, pnet=${{ matrix.network }}, ssl=${{ matrix.ssl }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         lisp: [sbcl, ccl, ecl]
+        network: [puma, libev, libuv]
+        ssl: [lisp, ffi]
     env:
-      SSL_BACKEND: lisp
+      PNET_BACKEND: ${{ matrix.network }}
+      SSL_BACKEND: ${{ matrix.ssl }}
     steps:
       - uses: actions/checkout@v4
 
@@ -79,18 +82,10 @@ jobs:
           esac
 
       - name: Run tests
-        run: |
-          set -eu
-          for backend in puma libev libuv; do
-            for ssl in lisp ffi; do
-              echo "::group::PNET_BACKEND=$backend SSL_BACKEND=$ssl"
-              PNET_BACKEND="$backend" SSL_BACKEND="$ssl" make test LISP="$LISP_BIN"
-              echo "::endgroup::"
-            done
-          done
+        run: make test LISP="$LISP_BIN"
 
   windows:
-    name: Windows (${{ matrix.lisp }})
+    name: Windows (${{ matrix.lisp }}, pnet=puma, ssl=lisp)
     runs-on: windows-2022
     timeout-minutes: 150
     strategy:
@@ -104,6 +99,7 @@ jobs:
           - lisp: ecl
             msys_packages: make openssl mingw-w64-x86_64-libuv mingw-w64-x86_64-gcc mingw-w64-x86_64-gmp mingw-w64-x86_64-libffi unzip coreutils
     env:
+      PNET_BACKEND: puma
       SSL_BACKEND: lisp
     steps:
       - name: Disable CRLF conversion
@@ -221,33 +217,32 @@ jobs:
         run: |
           set -eux
           WIN_ROOT="$(cygpath -m "$PWD")"
-          for backend in puma; do
-            echo "::group::PNET_BACKEND=$backend SSL_BACKEND=lisp"
-            PNET_BACKEND="$backend" SSL_BACKEND=lisp make test LISP="$LISP_BIN" \
-              CL_PNET_ROOT="$WIN_ROOT" \
-              BUILD_DIR="$WIN_ROOT/build"
-            echo "::endgroup::"
-          done
+          PNET_BACKEND=puma SSL_BACKEND=lisp make test LISP="$LISP_BIN" \
+            CL_PNET_ROOT="$WIN_ROOT" \
+            BUILD_DIR="$WIN_ROOT/build"
 
   freebsd:
-    name: FreeBSD (${{ matrix.lisp }})
+    name: FreeBSD (${{ matrix.lisp.name }}, pnet=${{ matrix.network }}, ssl=${{ matrix.ssl }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - lisp: sbcl
+        lisp:
+          - name: sbcl
             package: lang/sbcl
             lisp_bin: /usr/local/bin/sbcl
-          - lisp: ccl
+          - name: ccl
             package: lang/ccl
             lisp_bin: /usr/local/bin/ccl
-          - lisp: ecl
+          - name: ecl
             package: lang/ecl
             lisp_bin: /usr/local/bin/ecl
+        network: [puma, libev, libuv]
+        ssl: [lisp, ffi]
     env:
-      SSL_BACKEND: lisp
+      PNET_BACKEND: ${{ matrix.network }}
+      SSL_BACKEND: ${{ matrix.ssl }}
     steps:
       - uses: actions/checkout@v4
 
@@ -256,14 +251,14 @@ jobs:
         with:
           copyback: false
           prepare: |
-            pkg install -y ca_root_nss curl gmake libev libuv openssl ${{ matrix.package }}
+            pkg install -y ca_root_nss curl gmake libev libuv openssl ${{ matrix.lisp.package }}
           run: |
             set -eux
             export PATH="/usr/local/bin:$PATH"
-            LISP_BIN="${{ matrix.lisp_bin }}"
+            LISP_BIN="${{ matrix.lisp.lisp_bin }}"
             curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$HOME/quicklisp.lisp"
             QL_SETUP='(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
-            case "${{ matrix.lisp }}" in
+            case "${{ matrix.lisp.name }}" in
               sbcl)
                 "$LISP_BIN" --non-interactive --load "$HOME/quicklisp.lisp" \
                   --eval '(quicklisp-quickstart:install)'
@@ -285,10 +280,5 @@ jobs:
                   --eval '(ext:quit 0)'
                 ;;
             esac
-            for backend in puma libev libuv; do
-              for ssl in lisp ffi; do
-                echo "::group::PNET_BACKEND=$backend SSL_BACKEND=$ssl"
-                PNET_BACKEND="$backend" SSL_BACKEND="$ssl" gmake test LISP="$LISP_BIN"
-                echo "::endgroup::"
-              done
-            done
+            PNET_BACKEND="${{ matrix.network }}" SSL_BACKEND="${{ matrix.ssl }}" \
+              gmake test LISP="$LISP_BIN"
