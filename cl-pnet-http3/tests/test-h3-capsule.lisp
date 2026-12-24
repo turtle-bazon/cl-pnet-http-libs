@@ -109,26 +109,33 @@
       (check 'request-body-datagram-is-the-message
              (and got (equal '(1 2 3 4 5) (second got)))
              (format nil "got ~S" *server-datagrams*)))
-    ;; The other direction, on a server-initiated stream. The request stream was
-    ;; answered by the route the moment its body ended, and a second response on
-    ;; that stream is a stream error, so this uses stream 1 - which is also the
-    ;; only way to see a response body arrive as capsules rather than content.
+    ;; The other direction: a response body arriving as capsules rather than
+    ;; content.  A response belongs on its own client-initiated bidirectional
+    ;; stream.  The first request's stream already carries its answer, so open
+    ;; the next request stream and answer that one directly; a server-initiated
+    ;; bidirectional stream is not an HTTP/3 response stream (RFC 9114).
     (setf *client-datagrams* nil)
     ;; Header names are the lowercase strings a field section carries, not
     ;; keywords: the encoder writes what it is given and the peer reads a
     ;; keyword as the characters of its name.
-    (cl-pnet-http3::h3-send-response server-h3 1 200 '(("content-type" . "text/plain"))
-                                 nil t)
-    (cl-pnet-http3:h3-send-datagram-capsule server-h3 1 (u8 '(9 9 9)))
-    (cl-pnet-http3:h3-end-body server-h3 1)
-    (sleep 2)
-    (check 'response-body-datagram-reached-the-client
-           (and (first *client-datagrams*)
-                (equal '(9 9 9) (second (first *client-datagrams*))))
-           (format nil "got ~S" *client-datagrams*))
-    (check 'response-body-datagram-names-its-stream
-           (and (first *client-datagrams*) (= 1 (first (first *client-datagrams*))))
-           (format nil "got ~S" *client-datagrams*))
+    (let ((resp-stream
+            (cl-pnet-http3::h3-client-request client "POST" "/capsule-response"
+                                               :capsules t)))
+      (sleep 2)
+      (cl-pnet-http3::h3-send-response server-h3 resp-stream 200
+                                       '(("content-type" . "text/plain"))
+                                       nil t)
+      (cl-pnet-http3:h3-send-datagram-capsule server-h3 resp-stream (u8 '(9 9 9)))
+      (cl-pnet-http3:h3-end-body server-h3 resp-stream)
+      (sleep 2)
+      (check 'response-body-datagram-reached-the-client
+             (and (first *client-datagrams*)
+                  (equal '(9 9 9) (second (first *client-datagrams*))))
+             (format nil "got ~S" *client-datagrams*))
+      (check 'response-body-datagram-names-its-stream
+             (and (first *client-datagrams*)
+                  (= resp-stream (first (first *client-datagrams*))))
+             (format nil "got ~S" *client-datagrams*)))
     ;; A body that is not capsules stays content: the application still gets it.
     (check 'a-plain-body-is-not-capsules
            (cl-pnet-http3::h3-client-request client "GET" "/echo" :body "plain"
