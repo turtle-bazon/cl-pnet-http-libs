@@ -30,6 +30,41 @@
   ((reason :initarg :reason :initform "frame not allowed on this stream"))
   (:report (lambda (c s) (format s "HTTP/3 frame unexpected: ~A" (slot-value c 'reason)))))
 
+(define-condition h3-frame-error (error)
+  ((reason :initarg :reason :initform "malformed HTTP/3 frame"))
+  (:report (lambda (c s) (format s "HTTP/3 frame error: ~A" (slot-value c 'reason)))))
+
+(defun h3-server-close-protocol (conn code reason)
+  "Close CONN with an HTTP/3 error code, which is what a connection-level
+protocol error calls for (RFC 9114 7.2)."
+  (quic-log :warn "H3 connection error 0x~X: ~A" code reason)
+  (quic-close-connection conn code))
+
+(defmacro h3-with-connection-protocol-errors ((conn) &body body)
+  "Run BODY, closing CONN with the matching HTTP/3 error code on a protocol
+error.  Stream progress and stream completion run outside the request guard,
+so an error raised there would otherwise escape into the QUIC transport and be
+reported as a transport or internal error."
+  (let ((conn-sym (gensym "CONN")))
+    `(let ((,conn-sym ,conn))
+       (handler-case
+           (progn ,@body)
+         (h3-frame-error (c)
+           (h3-server-close-protocol ,conn-sym +h3-frame-error+
+                                     (slot-value c 'reason)))
+         (h3-frame-unexpected (c)
+           (h3-server-close-protocol ,conn-sym +h3-frame-unexpected+
+                                     (slot-value c 'reason)))
+         (h3-id-error (c)
+           (h3-server-close-protocol ,conn-sym +h3-id-error+
+                                     (slot-value c 'reason)))
+         (h3-settings-error (c)
+           (h3-server-close-protocol ,conn-sym +h3-settings-error+
+                                     (slot-value c 'reason)))
+         (h3-message-error (c)
+           (h3-server-close-protocol ,conn-sym +h3-message-error+
+                                     (slot-value c 'reason)))))))
+
 (defun h3-string-to-octets (text)
   "TEXT as octets. Used for the ASCII-only structured field values."
   (let ((out (make-array (length text) :element-type '(unsigned-byte 8))))
@@ -697,8 +732,15 @@ is raised, so the ones we raise are here.")
 (defconstant +h3-frame-unexpected+ #x105
   "A frame the stream type does not allow: a connection error (section 7.2).")
 
+(defconstant +h3-frame-error+ #x106
+  "A frame is malformed, such as one whose payload does not match its frame
+type (RFC 9114 section 7.1): a connection error.")
+
 (defconstant +h3-id-error+ #x108
   "An identifier is wrong or not one we offered: a connection error.")
+
+(defconstant +h3-settings-error+ #x109
+  "A SETTINGS frame is malformed: a connection error.")
 
 (defconstant +h3-message-error+ #x10E
   "A malformed request or response: a stream error (section 4.1.2).")
@@ -837,30 +879,49 @@ answer yet."
                (incf pos consumed)))
     (nreverse frames)))
 
+(defun h3-frame-varint (payload what)
+  "Decode PAYLOAD as exactly one QUIC varint.
+A truncated varint or any trailing octets make the frame malformed, which
+RFC 9114 section 7.1 makes an H3_FRAME_ERROR connection error rather than a
+QUIC transport frame error."
+  (when (zerop (length payload))
+    (error 'h3-frame-error
+           :reason (format nil "~A: varint truncated at 0" what)))
+  (handler-case
+      (multiple-value-bind (value used) (decode-varint payload 0)
+        (when (< used (length payload))
+          (error 'h3-frame-error
+                 :reason (format nil "~A has ~D trailing byte~:P"
+                                 what (- (length payload) used))))
+        value)
+    (quic-frame-error (c)
+      (error 'h3-frame-error
+             :reason (format nil "~A: ~A" what c)))))
+
 (defun h3-send-goaway (h3-conn stream-id &optional (error-code 0))
   "Send GOAWAY frame (type 0x07) on server's control stream.
-STREAM-ID is the last stream ID the server will accept."
-  (let* ((payload (quic-cat
-                               (encode-varint stream-id)
-                               (encode-varint error-code)))
+STREAM-ID is the last stream ID the server will accept.  RFC 9114 section
+7.2.6 gives GOAWAY no error code, so ERROR-CODE is accepted only for call
+compatibility and is not encoded."
+  (declare (ignore error-code))
+  (let* ((payload (encode-varint stream-id))
          (frame (h3-encode-frame +h3-frame-goaway+ payload)))
     (quic-send-stream-data (h3-connection-quic-conn h3-conn)
                            (h3-connection-control-stream-id h3-conn)
                            frame)
     (setf (h3-connection-draining h3-conn) t
           (h3-connection-drain-stream-id h3-conn) stream-id
-          (h3-connection-drain-error h3-conn) error-code)
+          (h3-connection-drain-error h3-conn) 0)
     frame))
 
 (defun h3-process-goaway (h3-conn payload)
-  "Process incoming GOAWAY frame. Returns (values stream-id error-code)."
-  (multiple-value-bind (stream-id n1) (decode-varint payload 0)
-    (multiple-value-bind (error-code n2) (decode-varint payload n1)
-      (declare (ignore n2))
-      (setf (h3-connection-draining h3-conn) t
-            (h3-connection-drain-stream-id h3-conn) stream-id
-            (h3-connection-drain-error h3-conn) error-code)
-      (values stream-id error-code))))
+  "Process incoming GOAWAY frame.  Returns the last stream ID.
+RFC 9114 section 7.2.6: the payload is one varint naming the last stream ID."
+  (let ((stream-id (h3-frame-varint payload "GOAWAY")))
+    (setf (h3-connection-draining h3-conn) t
+          (h3-connection-drain-stream-id h3-conn) stream-id
+          (h3-connection-drain-error h3-conn) 0)
+    stream-id))
 
 (defun h3-draining-p (h3-conn)
   "Check if connection is in draining state."
@@ -873,18 +934,19 @@ quic-note-stream-progress, which runs before FIN state is recorded)."
   (let ((h3 (quic-connection-application-state conn)))
     (when (and h3 (eq (h3-connection-role h3) :client))
       (let ((stream (quic-get-stream conn stream-id)))
-        ;; Only a client request stream has a response state. Do not create
-        ;; one for a server push stream or any stray stream that happens to
-        ;; finish; pushes have their own completion path below.
-        (when (and stream
-                   (zerop (logand stream-id 3))
-                   (gethash stream-id (h3-connection-client-responses h3)))
-          (h3-client-response-progress h3 stream stream-id))
-        ;; A push stream carries a response of its own, not the request's.
-        (when (gethash stream-id (h3-connection-uni-pushes h3))
-          (h3-push-complete h3 stream-id))
-        (let ((prev (h3-connection-prev-complete-callback h3)))
-          (when prev (funcall prev conn stream-id data)))))))
+        (h3-with-connection-protocol-errors (conn)
+          ;; Only a client request stream has a response state. Do not create
+          ;; one for a server push stream or any stray stream that happens to
+          ;; finish; pushes have their own completion path below.
+          (when (and stream
+                     (zerop (logand stream-id 3))
+                     (gethash stream-id (h3-connection-client-responses h3)))
+            (h3-client-response-progress h3 stream stream-id))
+          ;; A push stream carries a response of its own, not the request's.
+          (when (gethash stream-id (h3-connection-uni-pushes h3))
+            (h3-push-complete h3 stream-id))
+          (let ((prev (h3-connection-prev-complete-callback h3)))
+            (when prev (funcall prev conn stream-id data))))))))
 
 (defun h3-client-ensure-conn (conn)
   "Get or create the client H3 state for QUIC CONN."
@@ -1096,10 +1158,11 @@ and sweeps streams that completed before the handshake finished."
 (defun h3-server-sweep-streams (conn h3)
   "Dispatch streams that completed before H3 started.
 Bidi streams still missing bytes are left for the completion callback."
-  (maphash (lambda (id stream)
-             (declare (ignore id))
-             (h3-server-sweep-one h3 conn stream))
-           (quic-connection-streams conn)))
+  (h3-with-connection-protocol-errors (conn)
+    (maphash (lambda (id stream)
+               (declare (ignore id))
+               (h3-server-sweep-one h3 conn stream))
+             (quic-connection-streams conn))))
 
 (defun h3-server-sweep-one (h3 conn stream)
   "Dispatch one swept stream by type (RFC 9000 section 2.1).
@@ -1120,11 +1183,12 @@ bytes that have already been received."
     (when h3
       (let ((stream (quic-get-stream conn stream-id)))
         (when stream
-          (case (logand stream-id 3)
-            ;; RFC 9000 section 2.1: 0 client-bidi, 2 client-uni.
-            (0 (h3-server-request h3 conn stream-id stream))
-            (2 (h3-server-uni-progress h3 stream stream-id))
-            (t nil)))))))
+          (h3-with-connection-protocol-errors (conn)
+            (case (logand stream-id 3)
+              ;; RFC 9000 section 2.1: 0 client-bidi, 2 client-uni.
+              (0 (h3-server-request h3 conn stream-id stream))
+              (2 (h3-server-uni-progress h3 stream stream-id))
+              (t nil))))))))
 
 (defun h3-stream-bytes (stream)
   "Contiguous received bytes of STREAM as a fresh vector.
@@ -1200,23 +1264,27 @@ any prior handler. NIL unbinds SOCK and lets it fall back to the global."
         *h3-server-handler*)))
 
 (defun h3-note-stream-progress (conn stream stream-id)
-  "Forward new stream bytes to the HTTP/3 engine."
+  "Forward new stream bytes to the HTTP/3 engine.
+HTTP/3 protocol errors raised while decoding frames close the connection with
+their HTTP/3 error code (RFC 9114 section 8.1) instead of escaping into the
+QUIC transport, where they would be reported as a transport or internal error."
   (let ((h3 (quic-connection-application-state conn)))
     (when h3
-      (cond
-        ;; server role: client-initiated uni (2) and bidi (0) streams
-        ((eq (quic-connection-role conn) :server)
-         (case (logand stream-id 3)
-           (2 (h3-server-uni-progress h3 stream stream-id))
-           (0 (h3-server-request-progress h3 stream stream-id))))
-        ;; client role: server-initiated uni (3) and bidi (1) streams
-        ((eq (quic-connection-role conn) :client)
-         ;; Server-initiated uni (3) streams carry push/control/QPACK; only
-         ;; our own client-initiated bidi (0) streams carry responses. A
-         ;; server-initiated bidi (1) is not a HTTP/3 client response stream.
-         (case (logand stream-id 3)
-           (3 (h3-server-uni-progress h3 stream stream-id))
-           (0 (h3-client-response-progress h3 stream stream-id))))))))
+      (h3-with-connection-protocol-errors (conn)
+        (cond
+          ;; server role: client-initiated uni (2) and bidi (0) streams
+          ((eq (quic-connection-role conn) :server)
+           (case (logand stream-id 3)
+             (2 (h3-server-uni-progress h3 stream stream-id))
+             (0 (h3-server-request-progress h3 stream stream-id))))
+          ;; client role: server-initiated uni (3) and bidi (1) streams
+          ((eq (quic-connection-role conn) :client)
+           ;; Server-initiated uni (3) streams carry push/control/QPACK; only
+           ;; our own client-initiated bidi (0) streams carry responses. A
+           ;; server-initiated bidi (1) is not a HTTP/3 client response stream.
+           (case (logand stream-id 3)
+             (3 (h3-server-uni-progress h3 stream stream-id))
+             (0 (h3-client-response-progress h3 stream stream-id)))))))))
 
 ;;; Bridge QUIC connection and stream errors into HTTP/3 callbacks. QUIC
 ;;; itself only records the error and calls these hooks; HTTP/3 owns what a
@@ -1321,9 +1389,17 @@ after the bad one are never processed."
            (h3-server-close-protocol (h3-connection-quic-conn ,h3-sym)
                                      +h3-frame-unexpected+
                                      (slot-value c 'reason)))
+         (h3-frame-error (c)
+           (h3-server-close-protocol (h3-connection-quic-conn ,h3-sym)
+                                     +h3-frame-error+
+                                     (slot-value c 'reason)))
          (h3-id-error (c)
            (h3-server-close-protocol (h3-connection-quic-conn ,h3-sym)
                                      +h3-id-error+
+                                     (slot-value c 'reason)))
+         (h3-settings-error (c)
+           (h3-server-close-protocol (h3-connection-quic-conn ,h3-sym)
+                                     +h3-settings-error+
                                      (slot-value c 'reason)))))))
 
 (defun h3-server-reject-malformed (h3-conn stream-id reason)
@@ -1333,12 +1409,6 @@ receives one responds 400 rather than forwarding it."
 
   (quic-log :warn "H3-MALFORMED on stream ~A: ~A" stream-id reason)
   (h3-send-response h3-conn stream-id 400 nil))
-
-(defun h3-server-close-protocol (conn code reason)
-  "Close CONN with an HTTP/3 error code, which is what a connection-level
-protocol error calls for (RFC 9114 7.2)."
-  (quic-log :warn "H3 connection error 0x~X: ~A" code reason)
-  (quic-close-connection conn code))
 
 (defun h3-finish-capsule-body (h3 stream-id)
   "Close off STREAM-ID's capsule body now that the message has ended.

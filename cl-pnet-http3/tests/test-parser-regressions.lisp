@@ -100,6 +100,20 @@ a stuck thread cannot keep the suite from exiting."
         finally (return nil)))
 
 
+(defun queued-close-code (conn)
+  "The error code in the CONNECTION_CLOSE frame CONN queued, or NIL.
+Reads either CONNECTION_CLOSE type (0x1c or 0x1d); both carry the error code
+as the first varint after the frame type."
+  (loop for frame in (cl-pnet-quic::quic-connection-send-queue conn)
+        for type = (and (plusp (length frame)) (aref frame 0))
+        when (or (= type #x1c) (= type #x1d))
+          return (multiple-value-bind (code used)
+                     (cl-pnet-quic::decode-varint frame 1)
+                   (declare (ignore used))
+                   code)
+        finally (return nil)))
+
+
 (defun frame-type-queued-p (conn type)
   "True when CONN has a frame of single-byte varint TYPE queued."
   (loop for frame in (cl-pnet-quic::quic-connection-send-queue conn)
@@ -753,17 +767,31 @@ six hs slots, so a confirm path has something to drop."
   (let ((h3 (set-h3)))
     (= 7 (cl-pnet-http3::h3-uni-dispatch h3 6 (u8 '(1 2 3 4 5 6 7)) '(99 0) 7))))
 
-(regression goaway-carries-last-id-and-error
-  "GOAWAY did not round-trip its stream id and error code"
-  ;; RFC 9114 7.2.6: the frame carries the last stream the sender will process
-  ;; plus a code, and receiving it records both on the connection.
+(regression goaway-carries-last-id-only
+  "GOAWAY did not round-trip its last stream id, or accepted an error code"
+  ;; RFC 9114 7.2.6: the frame carries only the last stream the sender will
+  ;; process. Receiving it records the drain id, and any trailing octet is a
+  ;; malformed frame rather than a second varint.
   (let ((h3 (set-h3)))
-    (multiple-value-bind (sid code)
-        (cl-pnet-http3::h3-process-goaway h3 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 4)
-                                                         (cl-pnet-quic::encode-varint 0)))
-      (and (= sid 4) (= code 0)
+    (multiple-value-bind (sid extra)
+        (cl-pnet-http3::h3-process-goaway h3 (u8 '(4)))
+      (and (= sid 4)
+           (null extra)
            (cl-pnet-http3::h3-draining-p h3)
-           (= (cl-pnet-http3::h3-connection-drain-stream-id h3) 4)))))
+           (= (cl-pnet-http3::h3-connection-drain-stream-id h3) 4)
+           (= (cl-pnet-http3::h3-connection-drain-error h3) 0)
+           ;; The exact bytes a server sends: type 7, length 1, id 4.
+           (multiple-value-bind (ftype payload)
+               (cl-pnet-http3::h3-decode-frame (u8 '(7 1 4)) 0)
+             (and (= ftype cl-pnet-http3::+h3-frame-goaway+)
+                  (equalp payload (u8 '(4)))))
+           (signalled-p
+            (lambda ()
+              (cl-pnet-http3::h3-process-goaway h3 (u8 '(4 0))))
+            'cl-pnet-http3::h3-frame-error)
+           (signalled-p
+            (lambda () (cl-pnet-http3::h3-process-goaway h3 (u8 '())))
+            'cl-pnet-http3::h3-frame-error)))))
 
 (regression goaway-stops-streams-past-the-drain-id
   "new streams kept allocating past a received GOAWAY"
@@ -1234,9 +1262,73 @@ transport writes one."
     (multiple-value-bind (ftype payload)
         (h3-frame-type-and-payload (cl-pnet-http3::h3-send-goaway h3 4))
       (and (= ftype cl-pnet-http3::+h3-frame-goaway+)
-           (= (cl-pnet-quic::decode-varint payload 0) 4)
+           ;; RFC 9114 7.2.6: exactly one varint, no error code after it.
+           (equalp payload (u8 '(4)))
+           (equalp (cl-pnet-http3::h3-encode-frame
+                    cl-pnet-http3::+h3-frame-goaway+ payload)
+                   (u8 '(7 1 4)))
            (cl-pnet-http3::h3-connection-draining h3)
-           (= (cl-pnet-http3::h3-connection-drain-stream-id h3) 4)))))
+           (= (cl-pnet-http3::h3-connection-drain-stream-id h3) 4)
+           (= (cl-pnet-http3::h3-connection-drain-error h3) 0)))))
+
+(regression goaway-one-varint-on-a-control-stream-is-accepted
+  "a server GOAWAY carrying only its last stream id failed to parse"
+  ;; The real server packet has a client control stream: type 0x00, SETTINGS,
+  ;; then STREAM frame with GOAWAY length 1 and id 4. Parsing it must not treat
+  ;; the next byte as an error code and close with QUIC FRAME_ENCODING_ERROR.
+  (let* ((conn (make-quic-connection :role :server))
+         (h3 (cl-pnet-http3::make-h3-connection :quic-conn conn))
+         (escaped nil))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3"
+          (cl-pnet-quic::quic-connection-application-state conn) h3
+          (cl-pnet-quic::quic-connection-stream-complete-callback conn)
+          #'cl-pnet-http3::h3-server-stream-complete)
+    (handler-case
+        (cl-pnet-quic::quic-process-frames
+         conn
+         (stream-frame-bytes
+          2 0
+          (cl-pnet-quic::quic-cat
+           (u8 '(0))
+           (cl-pnet-http3::h3-encode-frame
+            cl-pnet-http3::+h3-frame-settings+ #())
+           (u8 '(7 1 4)))
+          t))
+      (error () (setf escaped t)))
+    (and (not escaped)
+         (not (close-queued-p conn))
+         (cl-pnet-http3::h3-draining-p h3)
+         (= (cl-pnet-http3::h3-connection-drain-stream-id h3) 4)
+         (= (cl-pnet-http3::h3-connection-drain-error h3) 0))))
+
+(regression malformed-goaway-closes-with-h3-frame-error
+  "a malformed GOAWAY closed with QUIC FRAME_ENCODING_ERROR or escaped"
+  ;; RFC 9114 7.1: a frame whose payload does not match its type is an
+  ;; H3_FRAME_ERROR connection error (0x106), not the QUIC transport error
+  ;; FRAME_ENCODING_ERROR (0x07), and it must not escape the stream hook.
+  (let* ((conn (make-quic-connection :role :server))
+         (h3 (cl-pnet-http3::make-h3-connection :quic-conn conn))
+         (escaped nil))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3"
+          (cl-pnet-quic::quic-connection-application-state conn) h3
+          (cl-pnet-quic::quic-connection-stream-complete-callback conn)
+          #'cl-pnet-http3::h3-server-stream-complete)
+    (handler-case
+        (cl-pnet-quic::quic-process-frames
+         conn
+         (stream-frame-bytes
+          2 0
+          (cl-pnet-quic::quic-cat
+           (u8 '(0))
+           (cl-pnet-http3::h3-encode-frame
+            cl-pnet-http3::+h3-frame-settings+ #())
+           (u8 '(7 2 4 0)))
+          t))
+      (error () (setf escaped t)))
+    (and (not escaped)
+         (eq (cl-pnet-quic::quic-connection-state conn) :closing)
+         (= (queued-close-code conn) cl-pnet-http3::+h3-frame-error+)
+         (= (queued-close-code conn) #x106))))
 (regression long-header-round-trips
   "an encoded long header did not decode back"
   (let* ((pkt (cl-pnet-quic::make-quic-packet
