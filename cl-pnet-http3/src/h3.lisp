@@ -416,7 +416,7 @@ can tell which request the push belongs to (RFC 9114 section 8.2.2)."
                                     (cons ":path" (or path "/")))))
          (promise (h3-encode-frame +h3-frame-push-promise+
                                    (quic-cat (encode-varint push-id) block))))
-    (quic-send-stream-data (h3-connection-quic-conn h3) stream-id promise)
+    (quic-send-blocked-data (h3-connection-quic-conn h3) stream-id promise nil)
     (setf (gethash push-id (h3-connection-pushes h3))
           (list :path (or path "/") :state :promised :request stream-id))
     promise))
@@ -547,7 +547,7 @@ tunnelled protocol writes to it afterwards."
          (qpack-bytes (qpack-encode (h3-connection-qpack-encoder h3-conn) all-headers))
          (headers-frame (h3-encode-frame +h3-frame-headers+ qpack-bytes))
          (body-bytes (when body (h3-body-octets body))))
-    (quic-send-stream-data (h3-connection-quic-conn h3-conn) stream-id headers-frame
+    (quic-send-blocked-data (h3-connection-quic-conn h3-conn) stream-id headers-frame
                            ;; A capsule body is written after the field section, so
                            ;; the request cannot be finished at the head even
                            ;; though no body bytes have been queued yet. Ending it
@@ -555,7 +555,7 @@ tunnelled protocol writes to it afterwards."
                            ;; a stream the server had already answered and closed.
                            ;; A tunnel is the same: its stream stays open for the
                            ;; protocol that follows the handshake.
-                           :fin (and (null body) (not capsules) (not tunnel)))
+                           (and (null body) (not capsules) (not tunnel)))
     (let ((result (when body-bytes
                     (h3-send-body-bytes h3-conn stream-id
                                         (h3-encode-data-frames body-bytes)
@@ -576,8 +576,8 @@ request does. A response that announces it may only be a 2xx or a 101."
                               announced))
          (qpack-bytes (qpack-encode (h3-connection-qpack-encoder h3-conn) all-headers))
          (headers-frame (h3-encode-frame +h3-frame-headers+ qpack-bytes)))
-    (quic-send-stream-data (h3-connection-quic-conn h3-conn) stream-id headers-frame
-                           :fin (and (null body) (not capsules)))
+    (quic-send-blocked-data (h3-connection-quic-conn h3-conn) stream-id headers-frame
+                           (and (null body) (not capsules)))
     (when body
       (let ((body-bytes (h3-body-octets body)))
         (h3-send-body-bytes h3-conn stream-id
@@ -613,7 +613,7 @@ peer's flow-control window is smaller than the body."
   (let* ((all-headers (acons ":status" (princ-to-string status) headers))
          (qpack-bytes (qpack-encode (h3-connection-qpack-encoder h3-conn) all-headers))
          (headers-frame (h3-encode-frame +h3-frame-headers+ qpack-bytes)))
-    (quic-send-stream-data (h3-connection-quic-conn h3-conn) stream-id headers-frame)))
+    (quic-send-blocked-data (h3-connection-quic-conn h3-conn) stream-id headers-frame nil)))
 
 (defun h3-send-body-chunk (h3-conn stream-id chunk)
   "Send a body chunk (DATA frame) without FIN. Use for streaming."

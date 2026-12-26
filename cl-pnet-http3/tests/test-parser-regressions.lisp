@@ -3904,3 +3904,116 @@ upload: the field line has arrived and the body has not finished."
                (= etype cl-pnet-http3::+h3-frame-data+)
                (= 0 (length epayload))
                (= econs (length empty-frame))))))))
+
+;;; --- long HEADERS frames must be split into packet-sized STREAM frames ---
+
+(defun queued-stream-bytes (conn stream-id)
+  "Reassemble the STREAM frames queued on CONN for STREAM-ID.
+Returns (values bytes fin-offset) when the frames form one contiguous
+offset range, or NIL when they are not all STREAM frames for STREAM-ID."
+  (let ((pieces nil)
+        (fin-offset nil))
+    (dolist (frame (cl-pnet-quic::quic-connection-send-queue conn))
+      (unless (and (plusp (length frame))
+                   (<= #x08 (aref frame 0) #x0f))
+        (return-from queued-stream-bytes nil))
+      (let* ((ftype (aref frame 0))
+             (pos 1))
+        (multiple-value-bind (sid used)
+            (cl-pnet-quic::decode-varint frame pos)
+          (unless (= sid stream-id)
+            (return-from queued-stream-bytes nil))
+          (setf pos (+ pos used)))
+        (let ((offset 0)
+              (length nil))
+          (when (logtest ftype 2)
+            (multiple-value-bind (v used)
+                (cl-pnet-quic::decode-varint frame pos)
+              (setf offset v pos (+ pos used))))
+          (if (logtest ftype 4)
+              (multiple-value-bind (v used)
+                  (cl-pnet-quic::decode-varint frame pos)
+                (setf length v pos (+ pos used)))
+              (setf length (- (length frame) pos)))
+          (let ((data (subseq frame pos (+ pos length))))
+            (push (cons offset data) pieces)
+            (when (logtest ftype 1)
+              (setf fin-offset (+ offset length)))))))
+    (let ((sorted (sort pieces #'< :key #'car))
+          (expected 0)
+          (total 0))
+      (dolist (piece sorted)
+        (unless (= (car piece) expected)
+          (return-from queued-stream-bytes nil))
+        (incf expected (length (cdr piece)))
+        (setf total expected))
+      (let ((out (make-array total :element-type '(unsigned-byte 8))))
+        (dolist (piece sorted)
+          (replace out (cdr piece) :start1 (car piece)))
+        (values out fin-offset)))))
+
+(regression long-request-head-is-sent-in-packet-sized-frames
+  "a 5 KB request HEADERS frame was queued whole and never sent"
+  (let* ((conn (cl-pnet-quic:make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (path (concatenate 'string "/" (make-string 5000 :initial-element #\x)))
+         (room (- (cl-pnet-quic::quic-connection-max-packet-size conn) 40)))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3")
+    (cl-pnet-http3::h3-send-request h3 0 "GET" path nil)
+    (multiple-value-bind (bytes fin) (queued-stream-bytes conn 0)
+      (and bytes
+           (>= (length bytes) 5000)
+           (= fin (length bytes))
+           (every (lambda (frame)
+                    (<= (length frame) room))
+                  (cl-pnet-quic::quic-connection-send-queue conn))
+           (multiple-value-bind (ftype payload consumed)
+               (cl-pnet-http3::h3-decode-frame bytes 0)
+             (and (= ftype cl-pnet-http3::+h3-frame-headers+)
+                  (= consumed (length bytes))
+                  (let ((decoded (cl-pnet-http3::qpack-decode
+                                  (cl-pnet-http3::make-qpack-decoder)
+                                  payload)))
+                    (equal (cdr (assoc ":path" decoded :test #'string=))
+                           path))))))))
+
+(regression long-response-head-is-sent-in-packet-sized-frames
+  "a 5 KB response HEADERS frame was queued whole and never sent"
+  (let* ((conn (cl-pnet-quic:make-quic-connection :role :server))
+         (h3 (cl-pnet-http3::h3-server-ensure-conn conn))
+         (value (make-string 5000 :initial-element #\y))
+         (room (- (cl-pnet-quic::quic-connection-max-packet-size conn) 40)))
+    (cl-pnet-http3::h3-send-response h3 0 200 (list (cons "x-long" value)))
+    (multiple-value-bind (bytes fin) (queued-stream-bytes conn 0)
+      (and bytes
+           (>= (length bytes) 5000)
+           (= fin (length bytes))
+           (every (lambda (frame)
+                    (<= (length frame) room))
+                  (cl-pnet-quic::quic-connection-send-queue conn))
+           (multiple-value-bind (ftype payload consumed)
+               (cl-pnet-http3::h3-decode-frame bytes 0)
+             (and (= ftype cl-pnet-http3::+h3-frame-headers+)
+                  (= consumed (length bytes))
+                  (let ((decoded (cl-pnet-http3::qpack-decode
+                                  (cl-pnet-http3::make-qpack-decoder)
+                                  payload)))
+                    (and (equal (cdr (assoc ":status" decoded :test #'string=))
+                                "200")
+                         (equal (cdr (assoc "x-long" decoded :test #'string=))
+                                value)))))))))
+
+(regression quic-send-stream-data-rejects-a-frame-that-cannot-fit
+  "an oversized STREAM frame was queued instead of rejected"
+  (let ((conn (cl-pnet-quic:make-quic-connection :role :client)))
+    (let ((signal
+            (handler-case
+                (progn
+                  (cl-pnet-quic:quic-send-stream-data
+                   conn 0 (make-array 5000 :element-type '(unsigned-byte 8)))
+                  nil)
+              (cl-pnet-quic::quic-frame-error (c) c))))
+      (and signal
+           (search "cannot fit" (princ-to-string signal))
+           (null (cl-pnet-quic::quic-connection-send-queue conn))
+           (null (cl-pnet-quic::quic-get-stream conn 0))))))
