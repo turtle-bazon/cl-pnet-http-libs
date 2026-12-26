@@ -3583,10 +3583,54 @@ upload: the field line has arrived and the body has not finished."
 
 ;;; --- HTTP/3 client response completion, routing, authority and state ---
 
+(defun queued-stream-output (conn stream-id)
+  "Reassemble queued STREAM payloads for STREAM-ID on CONN.
+Frames for other streams and control frames in the same send queue are
+ignored. Returns NIL unless the pieces for STREAM-ID cover one contiguous
+range from offset 0."
+  (let ((pieces nil))
+    (dolist (frame (cl-pnet-quic::quic-connection-send-queue conn))
+      (when (and (plusp (length frame))
+                 (<= #x08 (aref frame 0) #x0f))
+        (let ((ftype (aref frame 0))
+              (pos 1))
+          (multiple-value-bind (sid used)
+              (cl-pnet-quic::decode-varint frame pos)
+            (when (= sid stream-id)
+              (setf pos (+ pos used))
+              (let ((offset 0)
+                    (length nil))
+                (when (logtest ftype 2)
+                  (multiple-value-bind (v used)
+                      (cl-pnet-quic::decode-varint frame pos)
+                    (setf offset v pos (+ pos used))))
+                (if (logtest ftype 4)
+                    (multiple-value-bind (v used)
+                        (cl-pnet-quic::decode-varint frame pos)
+                      (setf length v pos (+ pos used)))
+                    (setf length (- (length frame) pos)))
+                (push (cons offset (subseq frame pos (+ pos length))) pieces)))))))
+    (when pieces
+      (let* ((sorted (sort pieces #'< :key #'car))
+             (total (reduce #'+ sorted :key (lambda (piece) (length (cdr piece)))
+                            :initial-value 0))
+             (out (make-array total :element-type '(unsigned-byte 8)))
+             (expected 0))
+        (dolist (piece sorted)
+          (unless (= (car piece) expected)
+            (return-from queued-stream-output nil))
+          (replace out (cdr piece) :start1 expected)
+          (incf expected (length (cdr piece))))
+        out))))
+
 (defun request-stream-headers (conn stream-id)
   "Decode the HEADERS field section STREAM-ID sent on CONN, or NIL."
   (let* ((stream (cl-pnet-quic::quic-get-stream conn stream-id))
-         (bytes (and stream (copy-seq (cl-pnet-quic::quic-stream-send-buffer stream)))))
+         (stored (and stream
+                      (copy-seq (cl-pnet-quic::quic-stream-send-buffer stream))))
+         (bytes (if (and stored (plusp (length stored)))
+                    stored
+                    (queued-stream-output conn stream-id))))
     (when (and bytes (plusp (length bytes)))
       (multiple-value-bind (ftype payload consumed)
           (cl-pnet-http3::h3-decode-frame bytes 0 (length bytes))
