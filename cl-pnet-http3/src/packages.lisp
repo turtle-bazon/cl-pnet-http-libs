@@ -9,7 +9,10 @@
                 #:quic-connection-application-state
                 #:quic-connection-datagram-callback
                 #:quic-connection-peer-addr
+                #:quic-connection-peer-max-streams-bidi
+                #:quic-connection-peer-max-streams-uni
                 #:quic-connection-error
+                #:quic-connection-max-packet-size
                 #:quic-connection-role
                 #:quic-connection-stream-complete-callback
                 #:quic-connection-streams
@@ -103,4 +106,11 @@
    #:h3-client-install-deferred-upgrades
    #:h3-send-goaway
    #:h3-process-goaway
-   #:h3-draining-p))
+   #:h3-draining-p
+   #:h3-connection-client-goaway-callback
+   #:h3-client-capacity-p
+   #:h3-client-opened-bidi-count
+   #:h3-client-ensure-conn
+   #:h3-client-prepare-request
+   #:h3-client-send-request-chunk
+   #:h3-client-forget-stream))

@@ -174,6 +174,10 @@ field value at all."
   (prev-complete-callback nil) ; client: user's stream-complete callback, if any
   (client-responses (make-hash-table :test 'eql)) ; client: stream-id -> response state
   (response-callback nil) ; client: (fn stream-id status headers body)
+  ;; client: (fn last-stream-id) invoked when a peer GOAWAY arrives.
+  ;; Streams numbered <= LAST may finish on this connection; higher ones
+  ;; were not processed and a pooled caller resends them elsewhere.
+  (client-goaway-callback nil)
   ;; client: (fn stream-id status headers state) -> T to take the stream as a
   ;; tunnel (RFC 9220), NIL to treat it as an ordinary response. Installed by
   ;; h3-client-ws-request before the request goes out, cleared once the response
@@ -522,6 +526,23 @@ caller expects when it sends a final empty DATA frame."
                             frames))
              (apply #'quic-cat (nreverse frames)))))))
 
+(defun h3-client-request-bytes (h3-conn method path headers
+                                &optional body capsules tunnel &key authority)
+  "Build a request's HEADERS frame and (when present) DATA frame octets.
+Returns (values headers-frame body-bytes); BODY-BYTES is NIL for a request
+without a body, and an octet vector (possibly empty) otherwise."
+  (let* ((pseudo (h3-client-default-pseudo-headers
+                  (h3-connection-quic-conn h3-conn) authority))
+         (all-headers (append pseudo
+                              (list (cons ":method" method) (cons ":path" path))
+                              headers
+                              ;; Announced once, by the request's own field
+                              ;; section, and only when asked for.
+                              (if capsules (list (h3-capsule-protocol-header)) '())))
+         (qpack-bytes (qpack-encode (h3-connection-qpack-encoder h3-conn) all-headers)))
+    (values (h3-encode-frame +h3-frame-headers+ qpack-bytes)
+            (when body (h3-body-octets body)))))
+
 (defun h3-send-request (h3-conn stream-id method path headers
                         &optional body capsules tunnel &key authority)
   "Send HTTP/3 request on STREAM-ID via QUIC. HEADERS is list of (name . value).
@@ -536,17 +557,9 @@ to the application as content.
 TUNNEL says the stream becomes a tunnel after the response (Extended CONNECT,
 RFC 9220 section 3): the field section must not end the stream, because the
 tunnelled protocol writes to it afterwards."
-  (let* ((pseudo (h3-client-default-pseudo-headers
-                  (h3-connection-quic-conn h3-conn) authority))
-         (all-headers (append pseudo
-                              (list (cons ":method" method) (cons ":path" path))
-                              headers
-                              ;; Announced once, by the request's own field
-                              ;; section, and only when asked for.
-                              (if capsules (list (h3-capsule-protocol-header)) '())))
-         (qpack-bytes (qpack-encode (h3-connection-qpack-encoder h3-conn) all-headers))
-         (headers-frame (h3-encode-frame +h3-frame-headers+ qpack-bytes))
-         (body-bytes (when body (h3-body-octets body))))
+  (multiple-value-bind (headers-frame body-bytes)
+      (h3-client-request-bytes h3-conn method path headers body capsules tunnel
+                               :authority authority)
     (quic-send-blocked-data (h3-connection-quic-conn h3-conn) stream-id headers-frame
                            ;; A capsule body is written after the field section, so
                            ;; the request cannot be finished at the head even
@@ -921,11 +934,32 @@ RFC 9114 section 7.2.6: the payload is one varint naming the last stream ID."
     (setf (h3-connection-draining h3-conn) t
           (h3-connection-drain-stream-id h3-conn) stream-id
           (h3-connection-drain-error h3-conn) 0)
+    (let ((callback (h3-connection-client-goaway-callback h3-conn)))
+      (when (and callback (eq (h3-connection-role h3-conn) :client))
+        (funcall callback stream-id)))
     stream-id))
 
 (defun h3-draining-p (h3-conn)
   "Check if connection is in draining state."
   (h3-connection-draining h3-conn))
+
+(defun h3-client-opened-bidi-count (h3-conn)
+  "How many client-initiated bidirectional streams have been opened so far.
+QUIC stream IDs are allocated sequentially, so the next ID shifted down by
+two is the cumulative count MAX_STREAMS permits (RFC 9000 section 4.6)."
+  (ash (h3-connection-next-bidi h3-conn) -2))
+
+(defun h3-client-capacity-p (h3-conn)
+  "True when the client can open another bidirectional request stream now:
+the peer's MAX_STREAMS grant covers the next stream ID and a received GOAWAY
+does not forbid it. A caller pools on this before consuming an ID."
+  (let ((next (h3-connection-next-bidi h3-conn))
+        (drain-limit (h3-connection-drain-stream-id h3-conn)))
+    (and (or (not (h3-connection-draining h3-conn))
+             (not (and drain-limit (>= next drain-limit))))
+         (< (ash next -2)
+            (quic-connection-peer-max-streams-bidi
+             (h3-connection-quic-conn h3-conn))))))
 
 (defun h3-client-stream-complete (conn stream-id data)
   "Stream-completion hook for the H3 client: a response is only complete
@@ -1014,13 +1048,87 @@ more control-stream data."
                                  :datagrams (h3-connection-datagrams h3)))))))
 
 (defun h3-client-next-bidi (h3)
-  "Allocate the next client bidi stream ID, honoring a received GOAWAY."
-  (when (h3-connection-draining h3)
-    (let ((limit (h3-connection-drain-stream-id h3)))
-      (when (and limit (>= (h3-connection-next-bidi h3) limit))
-        (return-from h3-client-next-bidi nil))))
+  "Allocate the next client bidi stream ID, honoring a received GOAWAY and
+the peer's cumulative MAX_STREAMS grant."
+  (unless (h3-client-capacity-p h3)
+    (return-from h3-client-next-bidi nil))
   (prog1 (h3-connection-next-bidi h3)
     (incf (h3-connection-next-bidi h3) 4)))
+
+(defun h3-client-install-response-state (h3 stream-id method callback
+                                         on-headers on-data on-error
+                                         collect-body body-limit)
+  "Install the response state for a newly allocated client request stream.
+Both the direct request path and the pooled path use this, so response
+progress, QPACK blocked sections and cancellation behave identically."
+  (setf (gethash stream-id (h3-connection-client-responses h3))
+        (list :status nil :headers nil :pos 0
+              :method method :callback callback
+              :on-headers on-headers :on-data on-data :on-error on-error
+              :collect-body collect-body :body-limit body-limit
+              :body-bytes 0 :headers-delivered nil :trailers nil
+              :finished nil :stopped nil :cancelled nil
+              :body (make-array 0 :element-type '(unsigned-byte 8)
+                                :adjustable t :fill-pointer 0))))
+
+(defun h3-client-prepare-request (conn method path &key headers body callback
+                                                    capsules tunnel on-headers
+                                                    on-data on-error
+                                                    (collect-body t) body-limit
+                                                    authority)
+  "Allocate a client bidi stream and frame a request WITHOUT sending it.
+Returns (values stream-id framed-bytes body-total header-length), or
+(values NIL NIL 0 0) when the peer's MAX_STREAMS or a GOAWAY does not
+permit another stream. HEADER-LENGTH lets a chunked sender report upload
+progress in body octets rather than HEADERS frame octets. The caller
+sends FRAMED-BYTES in packet-sized chunks with FIN on the last one; the
+response state is already installed so H3 response decoding works
+identically to H3-CLIENT-REQUEST."
+  (let* ((h3 (h3-client-ensure-conn conn))
+         (sid (h3-client-next-bidi h3)))
+    (unless sid (return-from h3-client-prepare-request (values nil nil 0 0)))
+    (h3-client-open-control h3 conn)
+    (h3-client-install-response-state
+     h3 sid method callback on-headers on-data on-error collect-body body-limit)
+    (multiple-value-bind (headers-frame body-bytes)
+        (h3-client-request-bytes h3 method path headers body capsules tunnel
+                                 :authority authority)
+      (values sid
+              (if body-bytes
+                  (quic-cat headers-frame (h3-encode-data-frames body-bytes))
+                  headers-frame)
+              (if body-bytes (length body-bytes) 0)
+              (length headers-frame)))))
+
+(defun h3-client-send-request-chunk (h3 stream-id bytes &key (offset 0) fin
+                                                          (chunk-size 1000))
+  "Send the next chunk of BYTES at OFFSET on STREAM-ID via QUIC.
+Returns the new offset on success, or NIL when flow control refuses the
+chunk (the caller retries with the same OFFSET). FIN is applied only on
+the last chunk of BYTES, when FIN is true."
+  (let* ((qc (h3-connection-quic-conn h3))
+         (limit (min chunk-size (max 200 (- (quic-connection-max-packet-size qc)
+                                            60))))
+         (end (min (+ offset limit) (length bytes))))
+    (when (> end offset)
+      (let ((final (= end (length bytes))))
+        (when (cl-pnet-quic:quic-send-stream-data
+               qc stream-id (subseq bytes offset end)
+               :fin (and fin final) :store nil)
+          end)))))
+
+(defun h3-client-forget-stream (h3 stream-id)
+  "Forget every client-side trace of STREAM-ID without resetting it or
+running callbacks. Used when detaching a stream from a GOAWAY connection
+before resending it on another one: late frames on the old connection must
+not resurrect response, QPACK, capsule or tunnel callbacks."
+  (remhash stream-id (h3-connection-client-responses h3))
+  (remhash stream-id (h3-connection-pending-requests h3))
+  (remhash stream-id (h3-connection-blocked-sections h3))
+  (remhash stream-id (h3-connection-deferred-upgrades h3))
+  (remhash stream-id (h3-connection-capsule-parsers h3))
+  (h3-remove-stream-ws-callbacks h3 stream-id)
+  (values))
 
 (defun h3-client-request (conn method path &key headers body callback capsules
                                               tunnel on-headers on-data on-error
@@ -1040,15 +1148,8 @@ does not apply then); the CALLBACK receives NIL for the body."
          (sid (h3-client-next-bidi h3)))
     (unless sid (return-from h3-client-request nil))
     (h3-client-open-control h3 conn)
-    (setf (gethash sid (h3-connection-client-responses h3))
-          (list :status nil :headers nil :pos 0
-                :method method :callback callback
-                :on-headers on-headers :on-data on-data :on-error on-error
-                :collect-body collect-body :body-limit body-limit
-                :body-bytes 0 :headers-delivered nil :trailers nil
-                :finished nil :stopped nil :cancelled nil
-                :body (make-array 0 :element-type '(unsigned-byte 8)
-                                  :adjustable t :fill-pointer 0)))
+    (h3-client-install-response-state
+     h3 sid method callback on-headers on-data on-error collect-body body-limit)
     ;; The caller's headers only: h3-send-request adds :scheme and :authority
     ;; itself. Passing the defaults in as well sent every request with two
     ;; :scheme fields, which a conformant server rejects as a malformed field
