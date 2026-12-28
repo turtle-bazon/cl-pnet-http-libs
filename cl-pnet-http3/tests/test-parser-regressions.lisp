@@ -3749,7 +3749,12 @@ range from offset 0."
     (setf (getf state :status) 200)
     (cl-pnet-http3::h3-client-fire-response h3 0 state)
     (and (not called)
-         (getf state :finished))))
+         (getf state :finished)
+         ;; Once answered, the connection must not retain the response state
+         ;; (headers, handlers and callbacks) for the lifetime of the
+         ;; connection.  Letting go of it keeps an open connection from
+         ;; pinning every completed page in memory.
+         (null (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3))))))
 
 (regression authority-pseudo-header-is-used-from-request
   "the request's :authority was replaced by the peer address"

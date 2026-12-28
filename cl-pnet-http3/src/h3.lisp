@@ -2191,6 +2191,7 @@ follow it carry capsules and the field section is not in hand for each one."
   (unless (or (getf state :stopped) (getf state :finished))
     (setf (getf state :stopped) t)
     (ignore-errors (h3-cancel-request h3 stream-id 0))
+    (h3-client-forget-stream h3 stream-id)
     (let ((cb (getf state :on-error)))
       (when cb (funcall cb condition))))
   nil)
@@ -2235,6 +2236,10 @@ never finish) in this client while the server had long since sent it."
   "Invoke the client response callback once for STREAM-ID."
   (unless (or (getf state :finished) (getf state :stopped) (getf state :cancelled))
     (setf (getf state :finished) t)
+    ;; The response is complete: drop the request state so a long-lived
+    ;; connection does not retain every finished stream's headers, callbacks
+    ;; and buffered body until the connection closes.
+    (h3-client-forget-stream h3 stream-id)
     (let ((cb (getf state :callback))
           (body (if (getf state :collect-body t)
                     (copy-seq (getf state :body))
