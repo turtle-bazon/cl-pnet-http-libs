@@ -3664,14 +3664,15 @@ range from offset 0."
   (let* ((conn (make-quic-connection :role :client))
          (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
          (fired nil)
+         (seen-status nil)
          (seen-body nil))
     (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3")
     (cl-pnet-quic::quic-create-stream conn 0)
     (setf (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3))
           (response-state
            (lambda (sid status headers body)
-             (declare (ignore sid status headers))
-             (setf fired t seen-body body))))
+             (declare (ignore sid headers))
+             (setf fired t seen-status status seen-body body))))
     (let* ((body (response-stream-frames h3 "ok"))
            (len (length body))
            (split (- len 2)))
@@ -3688,7 +3689,8 @@ range from offset 0."
          conn (stream-frame-bytes 0 2 (subseq body 2 split) nil))
         (and held
              fired
-             (= 200 (getf (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3)) :status))
+             (= 200 seen-status)
+             (null (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3)))
              (= 2 (length seen-body))
              (equalp (cl-pnet-http3::h3-string-to-octets "ok") seen-body))))))
 
