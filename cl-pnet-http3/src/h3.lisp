@@ -2236,17 +2236,18 @@ never finish) in this client while the server had long since sent it."
   "Invoke the client response callback once for STREAM-ID."
   (unless (or (getf state :finished) (getf state :stopped) (getf state :cancelled))
     (setf (getf state :finished) t)
-    ;; The response is complete: drop the request state so a long-lived
-    ;; connection does not retain every finished stream's headers, callbacks
-    ;; and buffered body until the connection closes.
-    (h3-client-forget-stream h3 stream-id)
     (let ((cb (getf state :callback))
           (body (if (getf state :collect-body t)
                     (copy-seq (getf state :body))
                     nil)))
-      (when cb
-        (funcall cb stream-id (getf state :status) (getf state :headers)
-                 body)))))
+      (unwind-protect
+           (when cb
+             (funcall cb stream-id (getf state :status) (getf state :headers)
+                      body))
+        ;; The response is complete: drop the request state so a long-lived
+        ;; connection does not retain every finished stream's headers,
+        ;; callbacks and buffered body until the connection closes.
+        (h3-client-forget-stream h3 stream-id)))))
 
 (defun h3-server-uni-progress (h3 stream stream-id)
   "Forward newly arrived bytes on a client uni stream to the H3 engine."
