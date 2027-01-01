@@ -2186,11 +2186,15 @@ follow it carry capsules and the field section is not in hand for each one."
               (getf state :capsule-p)
               (h3-capsule-protocol-p (getf state :headers))))))
 
-(defun h3-client-fail-stream (h3 stream-id state condition)
-  "Fail STREAM-ID with CONDITION, reset it and stop its callbacks."
+(defun h3-client-fail-stream (h3 stream-id state condition &optional (error-code 0))
+  "Fail STREAM-ID with CONDITION, reset it and stop its callbacks.
+
+ERROR-CODE is the HTTP/3 application error code for the reset; the default
+0 (H3_NO_ERROR) is for a stream abandoned for our own reasons, while a
+malformed response carries H3_MESSAGE_ERROR (RFC 9114 4.1.2)."
   (unless (or (getf state :stopped) (getf state :finished))
     (setf (getf state :stopped) t)
-    (ignore-errors (h3-cancel-request h3 stream-id 0))
+    (ignore-errors (h3-cancel-request h3 stream-id error-code))
     (h3-client-forget-stream h3 stream-id)
     (let ((cb (getf state :on-error)))
       (when cb (funcall cb condition))))
@@ -2233,8 +2237,20 @@ never finish) in this client while the server had long since sent it."
   nil)
 
 (defun h3-client-fire-response (h3 stream-id state)
-  "Invoke the client response callback once for STREAM-ID."
+  "Invoke the client response callback once for STREAM-ID.
+
+A finished response with no :status is malformed (RFC 9114 4.1.2: the
+absence of the mandatory :status pseudo-header). It is a stream error of
+type H3_MESSAGE_ERROR, reported through ON-ERROR rather than answered to
+ON-RESPONSE with a NIL status and no headers."
   (unless (or (getf state :finished) (getf state :stopped) (getf state :cancelled))
+    (if (null (getf state :status))
+        (return-from h3-client-fire-response
+          (h3-client-fail-stream
+           h3 stream-id state
+           (make-condition 'h3-message-error
+                           :reason "response ended without :status")
+           +h3-message-error+)))
     (setf (getf state :finished) t)
     (let ((cb (getf state :callback))
           (body (if (getf state :collect-body t)

@@ -3758,6 +3758,65 @@ range from offset 0."
          ;; pinning every completed page in memory.
          (null (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3))))))
 
+(regression response-ended-by-an-early-empty-fin-still-delivers
+  "an empty FIN that overtook its data answered with an empty 200-less response"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (fired nil)
+         (errors nil)
+         (seen-status nil)
+         (seen-body nil))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3")
+    (cl-pnet-quic::quic-create-stream conn 0)
+    (setf (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3))
+          (list :status nil :headers nil :pos 0 :collect-body t :body-bytes 0
+                :finished nil :stopped nil :cancelled nil
+                :on-error (lambda (c) (push c errors))
+                :callback (lambda (sid status headers body)
+                            (declare (ignore sid headers))
+                            (setf fired t seen-status status seen-body body))
+                :body (make-array 0 :element-type '(unsigned-byte 8)
+                                  :adjustable t :fill-pointer 0)))
+    (let* ((body (response-stream-frames h3 "ok"))
+           (len (length body)))
+      ;; The server's final empty FIN STREAM frame overtakes the data: it
+      ;; arrives first, so nothing is contiguous to it yet.
+      (cl-pnet-quic::quic-process-frames
+       conn (stream-frame-bytes 0 len (make-array 0 :element-type '(unsigned-byte 8)) t))
+      (let ((early fired))
+        (cl-pnet-quic::quic-process-frames
+         conn (stream-frame-bytes 0 0 body t))
+        (and (not early)
+             fired
+             (null errors)
+             (= 200 seen-status)
+             (equalp (cl-pnet-http3::h3-string-to-octets "ok") seen-body))))))
+
+(regression response-finished-without-status-goes-to-on-error
+  "a response stream that ended with no :status called ON-RESPONSE with NIL"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (fired nil)
+         (got-error nil))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3")
+    (cl-pnet-quic::quic-create-stream conn 0)
+    (setf (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3))
+          (list :status nil :headers nil :pos 0 :collect-body t :body-bytes 0
+                :finished nil :stopped nil :cancelled nil
+                :on-error (lambda (c) (setf got-error c))
+                :callback (lambda (&rest args) (declare (ignore args))
+                                               (setf fired t))
+                :body (make-array 0 :element-type '(unsigned-byte 8)
+                                  :adjustable t :fill-pointer 0)))
+    ;; An answer that ends at once, with no field section at all.
+    (cl-pnet-quic::quic-process-frames
+     conn (stream-frame-bytes 0 0 (make-array 0 :element-type '(unsigned-byte 8)) t))
+    (and (not fired)
+         (typep got-error 'cl-pnet-http3::h3-message-error)
+         ;; RFC 9114 4.1.2: a malformed response is an H3_MESSAGE_ERROR stream
+         ;; error, so the reset carries that code.
+         (frame-type-queued-p conn #x04))))
+
 (regression authority-pseudo-header-is-used-from-request
   "the request's :authority was replaced by the peer address"
   (let* ((conn (make-quic-connection :role :client))
