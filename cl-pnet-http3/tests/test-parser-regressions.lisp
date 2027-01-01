@@ -3817,6 +3817,48 @@ range from offset 0."
          ;; error, so the reset carries that code.
          (frame-type-queued-p conn #x04))))
 
+(regression response-with-a-held-field-section-waits-for-its-fin
+  "a FIN while the HEADERS block was blocked on QPACK reset a valid response"
+  (let* ((conn (make-quic-connection :role :client))
+         (h3 (cl-pnet-http3::h3-client-ensure-conn conn))
+         (fired nil)
+         (errors nil)
+         (seen-status nil))
+    (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) "h3")
+    (cl-pnet-quic::quic-create-stream conn 0)
+    (setf (gethash 0 (cl-pnet-http3::h3-connection-client-responses h3))
+          (list :status nil :headers nil :pos 0 :collect-body t :body-bytes 0
+                :finished nil :stopped nil :cancelled nil
+                :on-error (lambda (c) (push c errors))
+                :callback (lambda (id status headers body)
+                            (declare (ignore id headers body))
+                            (setf fired t seen-status status))
+                :body (make-array 0 :element-type '(unsigned-byte 8)
+                                  :adjustable t :fill-pointer 0)))
+    ;; HEADERS with Required Insert Count 1, Base 1 and a dynamic indexed
+    ;; field line for entry 0 (":status" "200"), which the encoder stream has
+    ;; not delivered yet, followed by the FIN.
+    (cl-pnet-quic::quic-process-frames
+     conn (stream-frame-bytes
+           0 0
+           (cl-pnet-quic::quic-cat
+            (cl-pnet-quic::encode-varint cl-pnet-http3::+h3-frame-headers+)
+            (cl-pnet-quic::encode-varint 3)
+            (vector #x01 #x00 #x80))
+           t))
+    (let ((at-fin (list fired errors
+                        (hash-table-count (cl-pnet-http3::h3-connection-blocked-sections h3))
+                        (cl-pnet-quic::quic-stream-reset-p conn 0))))
+      ;; The encoder stream: Set Dynamic Table Capacity 64, then Insert With
+      ;; Literal Name ":status" "200".
+      (let ((enc (u8 (list #x3F #x21 #x47 #x3A #x73 #x74 #x61 #x74 #x75 #x73
+                           #x03 #x32 #x30 #x30))))
+        (cl-pnet-http3::h3-uni-encoder-data h3 enc (list 2 0) (length enc)))
+      (and (equal at-fin (list nil nil 1 nil))
+           fired
+           (= 200 seen-status)
+           (null errors)))))
+
 (regression authority-pseudo-header-is-used-from-request
   "the request's :authority was replaced by the peer address"
   (let* ((conn (make-quic-connection :role :client))

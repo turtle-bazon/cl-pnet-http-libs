@@ -1899,7 +1899,12 @@ request it could not read yet."
     (if (eq (h3-connection-role h3) :client)
         (let ((state (gethash stream-id (h3-connection-client-responses h3))))
           (when state
-            (h3-client-retry-blocked h3 stream-id state)))
+            (let ((decoded (h3-client-retry-blocked h3 stream-id state))
+                  (stream (gethash stream-id (quic-connection-streams conn))))
+              ;; A FIN that arrived while the field section was held waited for
+              ;; this decode; the response is delivered now that :status is here.
+              (when (and decoded stream (quic-stream-complete-p stream))
+                (h3-client-response-progress h3 stream stream-id)))))
         (h3-server-retry-request h3 conn stream-id))))
 
 (defun h3-uni-decoder-data (h3 buf state avail)
@@ -2012,6 +2017,45 @@ stream and never on a push stream, and a PRIORITY_UPDATE on neither
       (setf (gethash push-id (h3-connection-pushes h3))
             (list :state :complete :stream stream-id)))))
 
+(defun h3-client-deliver-finished-response (h3 stream-id state)
+  "Close the capsule body of a finished response and fire ON-RESPONSE.
+A truncated capsule body is logged instead, never delivered."
+  (let ((truncated (h3-finish-capsule-body h3 stream-id)))
+    (cond (truncated
+           (quic-log :warn "H3: capsule body on stream ~A: ~A"
+                     stream-id (slot-value truncated 'reason)))
+          (t (h3-client-fire-response h3 stream-id state)))))
+
+(defun h3-client-retire-response-stream (h3 stream-id state stream)
+  "Complete STREAM-ID once STREAM is complete.
+An Extended CONNECT response (RFC 9220) is a 101/2xx whose stream stays
+open for the tunnelled protocol. When the client installed a handoff for
+this stream, the handoff decides: T takes the stream as a tunnel (the
+callbacks are installed and the ordinary response callback is not fired),
+NIL leaves it as an ordinary response. Once the tunnel callbacks are
+installed the stream is a tunnel for the rest of its life: DATA frames
+go to the tunnel, and the stream's end is the tunnel's close."
+  (cond
+    ((gethash stream-id (h3-connection-ws-data-callbacks h3))
+     (when (quic-stream-complete-p stream)
+       (let ((close-callback (gethash stream-id
+                                      (h3-connection-ws-close-callbacks h3))))
+         (h3-remove-stream-ws-callbacks h3 stream-id)
+         (when close-callback (funcall close-callback)))))
+    ((and (h3-connection-client-tunnel-handoff h3)
+          (getf state :status))
+     (let ((accepted (funcall (h3-connection-client-tunnel-handoff h3)
+                              stream-id (getf state :status)
+                              (getf state :headers) state)))
+       (h3-client-clear-tunnel-handoff h3)
+       (if accepted
+           (h3-client-install-deferred-upgrades h3)
+           (when (quic-stream-complete-p stream)
+             (h3-client-deliver-finished-response h3 stream-id state)))))
+    (t
+     (when (quic-stream-complete-p stream)
+       (h3-client-deliver-finished-response h3 stream-id state)))))
+
 (defun h3-client-response-progress (h3 stream stream-id)
   "Client: decode frames arriving on a request stream (the server's
 response). Each call consumes only the newly arrived bytes; the response
@@ -2050,42 +2094,12 @@ callback fires once, on FIN."
                                   new-pos))
       (when (getf state :stopped)
         (return-from h3-client-response-progress nil))
-      ;; An Extended CONNECT response (RFC 9220) is a 101/2xx whose stream stays
-      ;; open for the tunnelled protocol. When the client installed a handoff for
-      ;; this stream, the handoff decides: T takes the stream as a tunnel (the
-      ;; callbacks are installed and the ordinary response callback is not fired),
-      ;; NIL leaves it as an ordinary response. Once the tunnel callbacks are
-      ;; installed the stream is a tunnel for the rest of its life: DATA frames
-      ;; go to the tunnel, and the stream's end is the tunnel's close.
-      (cond
-        ((gethash stream-id (h3-connection-ws-data-callbacks h3))
-         (when (quic-stream-complete-p stream)
-           (let ((close-callback (gethash stream-id
-                                          (h3-connection-ws-close-callbacks h3))))
-             (h3-remove-stream-ws-callbacks h3 stream-id)
-             (when close-callback (funcall close-callback)))))
-        ((and (h3-connection-client-tunnel-handoff h3)
-              (getf state :status))
-         (let ((accepted (funcall (h3-connection-client-tunnel-handoff h3)
-                                  stream-id (getf state :status)
-                                  (getf state :headers) state)))
-           (h3-client-clear-tunnel-handoff h3)
-           (when accepted
-             (h3-client-install-deferred-upgrades h3)
-             (return-from h3-client-response-progress nil)))
-         (when (quic-stream-complete-p stream)
-           (let ((truncated (h3-finish-capsule-body h3 stream-id)))
-             (cond (truncated
-                    (quic-log :warn "H3: capsule body on stream ~A: ~A"
-                              stream-id (slot-value truncated 'reason)))
-                   (t (h3-client-fire-response h3 stream-id state))))))
-        (t
-         (when (quic-stream-complete-p stream)
-           (let ((truncated (h3-finish-capsule-body h3 stream-id)))
-             (cond (truncated
-                    (quic-log :warn "H3: capsule body on stream ~A: ~A"
-                              stream-id (slot-value truncated 'reason)))
-                   (t (h3-client-fire-response h3 stream-id state))))))))))
+      ;; A field section still held for the QPACK encoder stream may be the
+      ;; one carrying :status, so the response is waiting, not malformed.
+      (when (and (null (getf state :status))
+                 (gethash stream-id (h3-connection-blocked-sections h3)))
+        (return-from h3-client-response-progress nil))
+      (h3-client-retire-response-stream h3 stream-id state stream))))
 
 (defun h3-client-fold-headers (h3 stream-id state decoded)
   "Fold one decoded response field section into STATE.  Interim 1xx sections
